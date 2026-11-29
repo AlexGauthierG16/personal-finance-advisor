@@ -135,3 +135,11 @@
   - Payments to different people can group together as "... [NAME]"; the same shop written two ways stays two merchants.
   - per_year assumes every month is like this one.
   - Analysis takes longer and costs more API calls.
+
+## Chat bubble (frontend)
+- "Ask a question" is now a round button fixed bottom-right that opens a panel (example chips, conversation, "How the agent got this answer" under each answer). Frontend only; `/api/ask` is unchanged. This replaces the single answer box described above.
+- Chips fill the question box and do not send (as before). Escape or Close closes the panel; the conversation stays.
+- Before an analysis is on screen, the panel says to analyse first and sends nothing. The page decides this itself, so after a reload it asks for a new analysis even if the server still holds the old one. If the server has lost it (restart), its 409 message appears in the chat.
+- Each question is still answered on its own: earlier messages are not sent to the model, and the panel says so. Follow-ups such as "and groceries?" will not be understood.
+- After a new analysis or a review, old answers stay with a note that they used earlier figures. "Reset my data" clears the conversation and drops any answer still on its way. The conversation lives only in the page: a reload clears it, nothing is saved.
+- Checked in headless Chrome at 1000px and 375px with a faked server (open/close, no send before analysis, history, warning, error, reset); not tried by hand, on a real phone or against the real model.

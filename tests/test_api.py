@@ -699,3 +699,18 @@ def test_page_has_the_coach_under_the_chart():
     assert page.index('id="chart"') < page.index("Your Coach") < page.index('id="review"')
     assert "How the Coach got these" in page
     assert "For categorising, amounts and dates are never sent" in page
+
+
+# ---------------------------------------------------------------- the chat bubble
+
+def test_page_has_a_floating_chat_instead_of_the_ask_section():
+    page = client.get("/").text
+    assert "5. Ask a question" not in page and '<section id="ask"' not in page
+    assert page.index("</main>") < page.index('id="chat-toggle"')      # outside the page flow
+    panel = page[page.index('id="chat-panel"'):page.index("<script")]
+    for part in ['id="chat-log"', 'id="ask-form"', 'id="question"', "Where can I save 50 euros this month?",
+                 "Am I over budget on eating out?", "What are my biggest expenses?"]:
+        assert part in panel, part
+    script = client.get("/app.js").text
+    assert '"/api/ask"' in script and "How the agent got this answer" in script
+    assert "Analyse a statement first" in script
