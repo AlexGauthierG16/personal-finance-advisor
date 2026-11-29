@@ -137,8 +137,8 @@ tr.over { background: var(--over-bg); }
 #preview tr.masked td.sent { background: var(--warn-bg); }
 .masked-label { font-size: .75rem; font-weight: 600; margin-left: .5em; color: var(--muted); }
 
-#how { margin-top: .75rem; border: 1px solid var(--line); border-radius: 8px; padding: .5rem .9rem; }
-#how summary { cursor: pointer; font-weight: 600; }
+.how { margin-top: .75rem; border: 1px solid var(--line); border-radius: 8px; padding: .5rem .9rem; }
+.how summary { cursor: pointer; font-weight: 600; }
 .steps { margin: .5rem 0; padding-left: 1.25rem; }
 .steps li { margin: .25rem 0; word-break: break-word; }
 .steps code { background: var(--bg); padding: 0 .3em; border-radius: 4px; }
@@ -169,3 +169,11 @@ tr.over { background: var(--over-bg); }
 button.small { margin-top: 0; padding: .2rem .65rem; font-size: .85rem; font-weight: 500; background: transparent; color: var(--accent); border: 1px solid var(--accent); }
 .saved { margin: .9rem 0 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .saved .negative { color: var(--over); }
+
+.tips { list-style: none; padding: 0; margin: .75rem 0 0; display: grid; gap: .75rem; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); }
+.tip { border: 1px solid var(--line); border-radius: 8px; padding: .75rem .9rem; background: var(--bg); overflow-wrap: anywhere; }
+.tip h3 { font-size: 1rem; margin: 0 0 .35rem; }
+.tip p { margin: .25rem 0 0; }
+.tip .saving { font-weight: 700; font-variant-numeric: tabular-nums; }
+.tip.flagged { border: 2px solid var(--warn-line); }
+.tip .warning { margin-top: .5rem; font-size: .85rem; }

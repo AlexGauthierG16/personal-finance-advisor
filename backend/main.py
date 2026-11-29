@@ -1,5 +1,6 @@
 # FastAPI app: serves frontend/ at / plus the API (/api/preview, /api/analyse, /api/review, /api/ask,
 # /api/memory, /api/reset) and GET /health, on one port.
+import logging
 import os
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -11,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend import analysis, categorise, privacy, user_state
-from backend.agent import answer_question, describe_steps, money
+from backend.agent import answer_question, coach, describe_steps, money
 from backend.categorise import CATEGORIES, EXPENSE_CATEGORIES, INCOME, NEEDS_REVIEW
 from backend.parser import parse_csv_text
 
@@ -150,6 +151,22 @@ def _remember(save_budget: bool) -> None:
                             f"{type(e).__name__}.") from e
 
 
+def _coach_payload() -> dict:
+    """The Coach's tips for the current analysis. A failure here never fails the analysis."""
+    s = _STATE
+    empty = {"tips": [], "steps": [], "finished": False, "numbers_checked": 0,
+             "unverified_numbers": []}
+    try:
+        result = coach(s["transactions"], s["labels"], s["budget"])
+    except Exception as e:  # the totals are already computed and saved: show them anyway
+        logging.warning("Coach failed: %s", type(e).__name__)
+        return {**empty, "error": "The Coach could not run this time. Your figures above are "
+                                  "not affected; click Analyse to try again."}
+    return {"tips": result.tips, "steps": describe_steps(result.tool_calls),
+            "finished": result.finished, "numbers_checked": result.numbers_checked,
+            "unverified_numbers": result.unverified_numbers, "error": result.error}
+
+
 @app.post("/api/preview")
 def api_preview(req: PreviewRequest):
     """What would be sent to the AI for each row. No model call, nothing stored."""
@@ -169,7 +186,7 @@ def api_analyse(req: AnalyseRequest):
     _STATE.update(transactions=transactions, labels=labels, budget=budget,
                   month=analysis.statement_month(transactions))
     _remember(save_budget=True)
-    return _analysis_payload()
+    return {**_analysis_payload(), "coach": _coach_payload()}
 
 
 @app.post("/api/review")

@@ -51,7 +51,24 @@ TOOLS = [
     _tool("needs_review_items", "Transactions the system could not categorise reliably, with their total."),
     _tool("list_transactions", "All transactions in one category, with their total.",
           {"category": {"type": "string", "enum": list(CATEGORIES)}}),
+    _tool("habit_cost", "Merchants with three or more purchases: how many, this month's total, "
+                        "the average per purchase, and the total per year at this month's rate."),
 ]
+
+MAX_TIPS = 5
+TIP_FIELDS = ("title", "detail", "saving")
+# The fixed request for the Coach. Its own digits never count as verified (see _check_tip).
+COACH_REQUEST = (
+    "Be my spending coach. Use the tools (include habit_cost and variance), then write 4-5 tips. "
+    "Each tip must be concrete, based only on my own numbers from the tools, something I can do "
+    "this month, and say how much it would save in EUR this month. The saving must be one figure "
+    "copied exactly from a tool result, such as a merchant's average per purchase, its total, or "
+    "the amount a category is over budget. Never do your own arithmetic. Use per_year only to "
+    "describe a habit's cost per year. No generic advice and no investment advice.\n"
+    "For this request, the answer format below replaces the sentence limit. Reply with JSON only: "
+    "a list of objects {\"title\": string, \"detail\": string, \"saving\": string}, where "
+    "saving is just the amount, as text."
+)
 
 
 @dataclass(frozen=True)
@@ -145,6 +162,14 @@ def _run_tool(name, args, transactions, categories, totals, budget) -> dict:
             items = analysis.transactions_in_category(transactions, categories, args.get("category"))
             return {"transactions": [_tx(t) for t in items],
                     "total": money(sum((t.amount for t in items), Decimal("0")))}
+        if name == "habit_cost":
+            habits = analysis.habit_cost(transactions, categories)
+            return {"habits": [{"merchant": h["merchant"], "count": h["count"],
+                                **{k: money(h[k]) for k in ("total", "average", "per_year")}}
+                               for h in habits],
+                    # no digits in this note: any number in a tool result counts as verified
+                    "note": "spending only; total is this month, average is per purchase, "
+                            "per_year assumes every month is like this one"}
         return {"error": f"unknown tool {name!r}; available: {[t['function']['name'] for t in TOOLS]}"}
     except Exception as e:  # a tool problem must never crash the loop
         return {"error": f"{type(e).__name__}: {e}"}
@@ -158,27 +183,24 @@ def _parse_args(raw):
     return args if isinstance(args, dict) else None
 
 
-def answer_question(question, transactions, categories, budget) -> AgentResult:
-    """Answer `question`; `categories[i]` labels `transactions[i]`; `budget` is {category: Decimal}."""
+def _run_agent(user_message, transactions, categories, budget):
+    """The tool-calling loop: (final text, tool trace, finished).
+
+    `finished` is False if the step limit was hit (text is None) or the reply was empty
+    (text is "").
+    """
     totals = analysis.totals_by_category(transactions, categories)
     analysis.check_totals(totals, transactions)
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": question}]
+                {"role": "user", "content": user_message}]
     trace = []
     for _ in range(MAX_STEPS):
         reply = llm.chat_with_tools(messages, TOOLS)
         calls = reply.get("tool_calls") or []
         if not calls:
-            text = reply.get("content")
-            if text:
-                missing = unverified_numbers(text, trace, question)
-                checked = len(answer_numbers(text))
-                if missing:
-                    text = ("Warning: these numbers could not be verified against the data: "
-                            + ", ".join(missing) + ".\n\n" + text)
-                return AgentResult(text, trace, True, missing, checked)
-            return AgentResult("The model returned an empty answer.", trace, False)
+            text = reply.get("content") or ""
+            return text, trace, bool(text)
         messages.append({
             "role": "assistant", "content": reply.get("content"),
             "tool_calls": [{"id": c["id"], "type": "function",
@@ -192,7 +214,75 @@ def answer_question(question, transactions, categories, budget) -> AgentResult:
                 result = _run_tool(c["name"], args, transactions, categories, totals, budget)
             trace.append({"name": c["name"], "arguments": c["arguments"], "result": result})
             messages.append({"role": "tool", "tool_call_id": c["id"], "content": json.dumps(result)})
-    return AgentResult(FALLBACK, trace, False)
+    return None, trace, False
+
+
+def answer_question(question, transactions, categories, budget) -> AgentResult:
+    """Answer `question`; `categories[i]` labels `transactions[i]`; `budget` is {category: Decimal}."""
+    text, trace, finished = _run_agent(question, transactions, categories, budget)
+    if not finished:
+        return AgentResult(FALLBACK if text is None else "The model returned an empty answer.",
+                           trace, False)
+    missing = unverified_numbers(text, trace, question)
+    checked = len(answer_numbers(text))
+    if missing:
+        text = ("Warning: these numbers could not be verified against the data: "
+                + ", ".join(missing) + ".\n\n" + text)
+    return AgentResult(text, trace, True, missing, checked)
+
+
+def _parse_tips(text: str) -> list[dict]:
+    """The well-formed tips in the Coach's JSON (at most MAX_TIPS); [] if it is not a list.
+
+    Numbers are read as the text the model wrote, so money never becomes a float.
+    """
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    try:
+        items = json.loads(text, parse_float=str, parse_int=str)
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    tips = [{k: item[k].strip() for k in TIP_FIELDS} for item in items
+            if isinstance(item, dict)
+            and all(isinstance(item.get(k), str) and item[k].strip() for k in TIP_FIELDS)]
+    return tips[:MAX_TIPS]
+
+
+def _tip_text(tip: dict) -> str:
+    # The labels keep a field that starts "150. " from being read as a list marker.
+    return "\n".join(f"{k}: {tip[k]}" for k in TIP_FIELDS)
+
+
+def _check_tip(tip: dict, trace) -> dict:
+    # No question is passed: the numbers in COACH_REQUEST are not the user's data.
+    return {**tip, "unverified_numbers": unverified_numbers(_tip_text(tip), trace),
+            "saving_has_amount": bool(NUMBER.search(tip["saving"]))}
+
+
+@dataclass(frozen=True)
+class CoachResult:
+    tips: list = field(default_factory=list)  # [{title, detail, saving, unverified_numbers, saving_has_amount}]
+    tool_calls: list = field(default_factory=list)
+    finished: bool = True
+    error: str | None = None  # why there are no tips
+    unverified_numbers: list = field(default_factory=list)
+    numbers_checked: int = 0
+
+
+def coach(transactions, categories, budget) -> CoachResult:
+    """Run the agent once with COACH_REQUEST and check every number in every tip."""
+    text, trace, finished = _run_agent(COACH_REQUEST, transactions, categories, budget)
+    if not finished:
+        error = (f"The Coach did not finish within {MAX_STEPS} steps." if text is None
+                 else "The Coach returned an empty answer.")
+        return CoachResult([], trace, False, error)
+    tips = [_check_tip(t, trace) for t in _parse_tips(text)]
+    if not tips:
+        return CoachResult([], trace, True, "The Coach's answer was not in the expected format.")
+    numbers = {n for t in tips for n in answer_numbers(_tip_text(t))}
+    missing = list(dict.fromkeys(n for t in tips for n in t["unverified_numbers"]))
+    return CoachResult(tips, trace, True, None, missing, len(numbers))
 
 
 def _count(n: int, singular: str, plural: str) -> str:
@@ -216,6 +306,8 @@ def _summarise(name: str, result: dict) -> str:
         if result["needs_review_spend"] != "0.00":
             text += f", with {result['needs_review_spend']} in Needs review counted as spending"
         return text
+    if name == "habit_cost":
+        return f"{_count(len(result['habits']), 'merchant', 'merchants')} seen three or more times"
     if name in ("needs_review_items", "list_transactions"):
         items = result["items"] if name == "needs_review_items" else result["transactions"]
         return f"{_count(len(items), 'transaction', 'transactions')}, total {result['total']}"

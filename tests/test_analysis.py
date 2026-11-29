@@ -1,10 +1,11 @@
+from datetime import date
 from decimal import Decimal as D
 from pathlib import Path
 
 import pytest
 
 from backend.analysis import (
-    check_totals, needs_review_items, needs_review_total, savings, spend,
+    check_totals, habit_cost, needs_review_items, needs_review_total, savings, spend,
     totals_by_category, transactions_in_category, variance,
 )
 from backend.categorise import CATEGORIES, read_labels
@@ -143,3 +144,80 @@ def test_transactions_in_category_unknown_raises(sept):
     txs, labels = sept
     with pytest.raises(ValueError):
         transactions_in_category(txs, labels, "Fun money")
+
+
+# --- habit_cost: merchants seen three or more times ---
+
+def made(*rows):
+    """Transactions from (description, amount) pairs."""
+    return [Transaction(date(2025, 1, 1), d, D(a)) for d, a in rows]
+
+
+def habits_of(*rows, label="Shopping"):
+    return habit_cost(made(*rows), [label] * len(rows))
+
+
+def test_habit_cost_sept_by_hand(sept):
+    # Esselunga 42.30+35.80+48.60, Carrefour 27.45+31.20+22.75, Glovo 18.50+21.90+16.40
+    assert habit_cost(*sept) == [
+        {"merchant": "ESSELUNGA MILANO LORENTEGGIO", "count": 3, "total": D("126.70"),
+         "average": D("42.23"), "per_year": D("1520.40")},
+        {"merchant": "CARREFOUR EXPRESS MILANO", "count": 3, "total": D("81.40"),
+         "average": D("27.13"), "per_year": D("976.80")},
+        {"merchant": "GLOVO ORDER", "count": 3, "total": D("56.80"),
+         "average": D("18.93"), "per_year": D("681.60")},
+    ]
+
+
+def test_habit_cost_needs_three_visits():
+    assert habits_of(("BAR", "-1.00"), ("BAR", "-1.00")) == []
+
+
+@pytest.mark.parametrize("descriptions", [
+    ("GLOVO ORDER 10231", "GLOVO ORDER 7", "glovo  order 10312"),
+    ("SHOP ORDINE 12", "SHOP ORDINE 13", "SHOP ORDINE"),
+    ("ATM TICKET N. 5", "ATM TICKET 66", "ATM TICKET #777"),
+    ("TRENO BIGLIETTO 1A2", "TRENO BIGLIETTO 99", "TRENO BIGLIETTO"),
+    ("CINEMA #12", "CINEMA # 13", "CINEMA"),
+    ("POS BAR 4421", "POS BAR 20251103", "POS BAR AB1234CD"),
+])
+def test_habit_cost_removes_order_and_ticket_numbers(descriptions):
+    (habit,) = habits_of(*((d, "-2.00") for d in descriptions))
+    assert habit["count"] == 3 and habit["total"] == D("6.00")
+    assert not any(ch.isdigit() for ch in habit["merchant"])
+
+
+def test_habit_cost_keeps_short_numbers_that_are_not_references():
+    (habit,) = habits_of(*[("TABACCHERIA VIA PADOVA 12", "-2.00")] * 3)
+    assert habit["merchant"] == "TABACCHERIA VIA PADOVA 12"
+
+
+def test_habit_cost_counts_spending_only():
+    rows = made(*[("SALARY", "10.00")] * 3, *[("SAVINGS", "-10.00")] * 3,
+                *[("POS", "-10.00")] * 3, *[("SHOP REFUND", "5.00")] * 3,
+                ("SHOP", "-1.00"), ("SHOP", "-1.00"), ("SHOP", "5.00"))
+    labels = (["Income"] * 3 + ["Transfer to own account"] * 3 + ["Needs review"] * 3
+              + ["Other"] * 3 + ["Shopping", "Shopping", "Other"])
+    assert habit_cost(rows, labels) == []
+
+
+def test_habit_cost_average_rounds_half_a_cent_up():
+    (habit,) = habits_of(*[("BAR", "-0.03")] * 2, *[("BAR", "-0.02")] * 2)  # 0.10 / 4 = 0.025
+    assert habit["average"] == D("0.03")
+    assert all(isinstance(habit[k], D) for k in ("total", "average", "per_year"))
+
+
+def test_habit_cost_sorts_by_total_then_name():
+    rows = [("B", "-1.00")] * 3 + [("C", "-2.00")] * 3 + [("A", "-1.00")] * 3
+    assert [h["merchant"] for h in habits_of(*rows)] == ["C", "A", "B"]
+
+
+def test_habit_cost_merchants_are_anonymised():
+    (habit,) = habits_of(*[("AMAZON MARIA.VERDI@EXAMPLE.COM CARTA 5555555555554444", "-3.00")] * 3)
+    assert habit["merchant"] == "AMAZON [EMAIL] CARTA [CARD]"
+
+
+def test_habit_cost_label_count_mismatch_raises(sept):
+    txs, labels = sept
+    with pytest.raises(ValueError):
+        habit_cost(txs, labels[:-1])

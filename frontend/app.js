@@ -296,7 +296,7 @@ async function resetData() {
     for (const input of document.querySelectorAll("#budget-fields input")) {
       input.value = BUDGET_DEFAULTS.find(([category]) => category === input.dataset.category)[1];
     }
-    for (const id of ["results", "review", "ask"]) $(id).hidden = true;
+    for (const id of ["results", "coach", "review", "ask"]) $(id).hidden = true;
     clearAnswer();
     renderMemory(memory);
     setStatus("Your saved data was deleted.");
@@ -367,13 +367,14 @@ async function analyse(event) {
   if (!file) return setStatus("Choose a CSV file first.", true);
   const button = $("analyse-btn");
   button.disabled = true;
-  setStatus("Reading and categorising your transactions…");
+  setStatus("Categorising your transactions, then asking your Coach\u2026");
   try {
     const budget = readBudget();
     const csv = await file.text();
     const data = await post("/api/analyse", { csv, budget });
     clearAnswer();
     render(data);
+    renderCoach(data.coach); // only a new analysis brings new tips
     setStatus(`Done: ${data.transaction_count} transactions analysed.`);
   } catch (e) {
     setStatus(e.message, true);
@@ -389,6 +390,7 @@ async function assign(id, category, button) {
     const data = await post("/api/review", { id, category });
     clearAnswer();
     render(data);
+    if (!$("coach").hidden) $("coach-stale").hidden = false;
     setStatus("Updated.");
   } catch (e) {
     setStatus(e.message, true);
@@ -416,24 +418,53 @@ async function ask(event) {
 
 function verificationText(data) {
   const prefix = "Numbers checked against tool results: ";
-  if (!data.finished) return prefix + "not checked, the agent ran out of steps";
+  if (!data.finished) return prefix + "not checked, the agent did not finish";
   if (data.unverified_numbers.length > 0) return prefix + "not verified: " + data.unverified_numbers.join(", ");
   if (data.numbers_checked === 0) return prefix + "no numbers in this answer";
   return prefix + "all verified";
 }
 
-function renderHow(data) {
-  const list = $("steps");
+function renderHow(data, ids) {
+  // The agent's steps and the number check, for an answer or for the Coach.
+  const list = $(ids.steps);
   list.replaceChildren();
   for (const step of data.steps) {
     const li = el("li", { className: step.ok ? "" : "failed" });
     li.append(el("code", {}, step.label), " \u2192 ", el("span", {}, step.summary));
     list.append(li);
   }
-  $("steps-empty").hidden = data.steps.length > 0;
-  const verification = $("verification");
+  $(ids.empty).hidden = data.steps.length > 0;
+  const verification = $(ids.verification);
   verification.textContent = verificationText(data);
   verification.classList.toggle("bad", !data.finished || data.unverified_numbers.length > 0);
+}
+
+// ---- the Coach -------------------------------------------------------------
+
+function tipCard(tip) {
+  const flagged = tip.unverified_numbers.length > 0 || !tip.saving_has_amount;
+  const li = el("li", { className: flagged ? "tip flagged" : "tip" });
+  const saving = tip.saving_has_amount && !/[\u20ac]|EUR/i.test(tip.saving)
+    ? `${tip.saving} \u20ac` : tip.saving;
+  li.append(el("h3", {}, tip.title), el("p", {}, tip.detail),
+            el("p", { className: "saving" }, `Would save: ${saving}`));
+  if (tip.unverified_numbers.length > 0) {
+    li.append(el("p", { className: "warning" },
+      `Not verified against your data: ${tip.unverified_numbers.join(", ")}. Treat with caution.`));
+  }
+  if (!tip.saving_has_amount) {
+    li.append(el("p", { className: "warning" }, "No saving amount was given."));
+  }
+  return li;
+}
+
+function renderCoach(coach) {
+  $("coach-stale").hidden = true;
+  $("coach-error").hidden = !coach.error;
+  $("coach-error").textContent = coach.error || "";
+  $("coach-tips").replaceChildren(...coach.tips.map(tipCard));
+  renderHow(coach, { steps: "coach-steps", empty: "coach-steps-empty", verification: "coach-verification" });
+  $("coach").hidden = false;
 }
 
 function showAnswer(data) {
@@ -452,7 +483,7 @@ function showAnswer(data) {
     warning.hidden = true;
   }
   $("answer").textContent = answer;
-  renderHow(data);
+  renderHow(data, { steps: "steps", empty: "steps-empty", verification: "verification" });
   $("answer-box").hidden = false;
 }
 

@@ -174,7 +174,8 @@ def test_system_prompt_rules_and_tools(monkeypatch, sept):
     assert "Needs review" in prompt
     assert all(c in prompt for c in CATEGORIES)
     names = [t["function"]["name"] for t in tools]
-    assert names == ["totals_by_category", "variance", "savings", "needs_review_items", "list_transactions"]
+    assert names == ["totals_by_category", "variance", "savings", "needs_review_items", "list_transactions",
+                     "habit_cost"]
     enum = next(t for t in tools if t["function"]["name"] == "list_transactions")["function"]["parameters"]["properties"]["category"]["enum"]
     assert tuple(enum) == CATEGORIES
 
@@ -449,3 +450,114 @@ def test_quoting_actual_and_budget_from_variance_is_verified(monkeypatch, sept):
 def test_a_wrong_budget_figure_is_still_flagged(monkeypatch, sept):
     FakeModel(monkeypatch, [ask([call("variance")]), say("Groceries: 208.10 against a 250.00 budget.")])
     assert run(sept).unverified_numbers == ["250.00"]
+
+
+# --- habit_cost as a tool ---
+
+def test_habit_cost_tool_result(monkeypatch, sept):
+    fake = FakeModel(monkeypatch, [ask([call("habit_cost")]), say("ok")])
+    (step,) = steps_of(run(sept))
+    (res,) = tool_results(fake.calls[1][0])
+    assert res["habits"][2] == {"merchant": "GLOVO ORDER", "count": 3, "total": "56.80",
+                                "average": "18.93", "per_year": "681.60"}
+    assert len(res["habits"]) == 3
+    assert not any(ch.isdigit() for ch in res["note"])     # a digit here would count as verified
+    assert step["summary"] == "3 merchants seen three or more times" and step["ok"]
+
+
+# --- the Coach: the same loop with a fixed request, JSON tips, the same number check ---
+
+def tip(title="Fewer deliveries", detail="You ordered 3 times from GLOVO ORDER.", saving="18.93"):
+    return {"title": title, "detail": detail, "saving": saving}
+
+
+def coach(monkeypatch, sept, final, tools=("habit_cost",)):
+    script = [ask([call(name, id=name) for name in tools])] if tools else []
+    script.append(say(final))
+    fake = FakeModel(monkeypatch, script)
+    txs, labels = sept
+    return agent.coach(txs, labels, BUDGET), fake
+
+
+def test_coach_uses_the_same_loop_with_a_fixed_request(monkeypatch, sept):
+    result, fake = coach(monkeypatch, sept, json.dumps([tip()] * 4))
+    messages, tools = fake.calls[0]
+    assert messages == [{"role": "system", "content": agent.SYSTEM_PROMPT},
+                        {"role": "user", "content": agent.COACH_REQUEST}]
+    assert tools == agent.TOOLS
+    assert [c["name"] for c in result.tool_calls] == ["habit_cost"]
+    assert result.finished and result.error is None
+    assert result.tips == [{**tip(), "unverified_numbers": [], "saving_has_amount": True}] * 4
+    assert result.numbers_checked == 2 and result.unverified_numbers == []
+
+
+def test_coach_request_states_the_rules():
+    r = agent.COACH_REQUEST
+    for needed in ["4-5", "own numbers", "this month", "saving", "investment", "generic",
+                   "JSON", "title", "detail", "arithmetic", "sentence"]:
+        assert needed in r, needed
+
+
+def test_coach_accepts_json_in_a_code_fence(monkeypatch, sept):
+    result, _ = coach(monkeypatch, sept, "```json\n" + json.dumps([tip()]) + "\n```")
+    assert len(result.tips) == 1 and result.error is None
+
+
+def test_coach_flags_the_invented_number_on_the_right_tip(monkeypatch, sept):
+    tips = [tip(), tip(title="Cook more", detail="Skip two orders.", saving="37.86")]
+    result, _ = coach(monkeypatch, sept, json.dumps(tips))
+    assert [t["unverified_numbers"] for t in result.tips] == [[], ["37.86"]]
+    assert result.unverified_numbers == ["37.86"]
+
+
+@pytest.mark.parametrize("field", ["title", "detail", "saving"])
+def test_coach_checks_every_field(monkeypatch, sept, field):
+    result, _ = coach(monkeypatch, sept, json.dumps([tip(**{field: "150. euros"})]))
+    assert result.tips[0]["unverified_numbers"] == ["150"]
+
+
+def test_coach_request_numbers_do_not_count_as_verified(monkeypatch, sept):
+    # the request says "4-5 tips"; with no tool call, neither number comes from the data
+    result, _ = coach(monkeypatch, sept, json.dumps([tip(detail="Do it 4 times.", saving="5")]), tools=())
+    assert result.tips[0]["unverified_numbers"] == ["4", "5"]
+
+
+def test_coach_marks_a_saving_without_an_amount(monkeypatch, sept):
+    result, _ = coach(monkeypatch, sept, json.dumps([tip(saving="quite a lot")]))
+    assert result.tips[0]["saving_has_amount"] is False
+
+
+def test_coach_json_numbers_keep_their_written_text(monkeypatch, sept):
+    final = '[{"title": "t", "detail": "d", "saving": 56.80}, {"title": "t", "detail": "d", "saving": 3}]'
+    result, _ = coach(monkeypatch, sept, final)
+    assert [t["saving"] for t in result.tips] == ["56.80", "3"]
+    assert result.unverified_numbers == []
+
+
+@pytest.mark.parametrize("final", [
+    "Here are some tips.", '{"tips": []}', "[]", '["a tip"]', '[{"title": "t", "detail": "d"}]',
+    '[{"title": "", "detail": "d", "saving": "1"}]', '[{"title": "t", "detail": "d", "saving": true}]',
+    '[{"title": "t", "detail": "d", "saving": null}]', '[{"title": "t", "detail": "d", "saving": NaN}]',
+])
+def test_coach_bad_output_gives_no_tips_and_an_error(monkeypatch, sept, final):
+    result, _ = coach(monkeypatch, sept, final)
+    assert result.tips == [] and "format" in result.error
+
+
+def test_coach_drops_bad_items_and_keeps_at_most_five(monkeypatch, sept):
+    items = ["junk"] + [tip(title=f"Tip {c}") for c in "abcdefg"]
+    result, _ = coach(monkeypatch, sept, json.dumps(items))
+    assert [t["title"] for t in result.tips] == ["Tip a", "Tip b", "Tip c", "Tip d", "Tip e"]
+
+
+def test_coach_step_limit(monkeypatch, sept):
+    fake = FakeModel(monkeypatch, lambda n: ask([call("savings", id=f"c{n}")]))
+    result = agent.coach(*sept, BUDGET)
+    assert len(fake.calls) == agent.MAX_STEPS
+    assert result.finished is False and result.tips == [] and "steps" in result.error
+    assert len(result.tool_calls) == agent.MAX_STEPS
+
+
+def test_coach_empty_reply(monkeypatch, sept):
+    result, _ = coach(monkeypatch, sept, "")
+    assert result.finished is False and result.tips == [] and "empty" in result.error

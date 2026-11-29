@@ -28,7 +28,7 @@
 
     <section id="preview" aria-labelledby="h-preview" hidden>
       <h2 id="h-preview">What we send to the AI</h2>
-      <p class="note"><strong>Amounts and dates are never sent.</strong></p>
+      <p class="note"><strong>For categorising, amounts and dates are never sent.</strong></p>
       <p id="preview-summary" class="hint"></p>
       <div class="table-wrap preview-wrap" tabindex="0" role="region" aria-label="Descriptions before and after anonymising">
         <table>
@@ -39,7 +39,7 @@
           <tbody id="preview-rows"></tbody>
         </table>
       </div>
-      <p class="hint">When you ask a question, the AI also sees your category totals and amounts, and anonymised descriptions of the transactions it looks up.</p>
+      <p class="hint">After each analysis the Coach (the same AI) also sees your category totals, budget and amounts, and anonymised descriptions of the transactions it looks up. So does the AI when you ask a question. Dates are not sent.</p>
     </section>
 
     <section aria-labelledby="h-budget">
@@ -78,6 +78,20 @@
       <p id="saved-hint" class="hint"></p>
     </section>
 
+    <section id="coach" aria-labelledby="h-coach" hidden>
+      <h2 id="h-coach">Your Coach</h2>
+      <p class="hint">Written by the AI from your figures. Numbers it cannot back up are flagged.</p>
+      <p id="coach-stale" class="warning" role="status" hidden>These tips were written before your latest review changes. Click Analyse to get new ones (the statement is categorised again).</p>
+      <p id="coach-error" class="status error" hidden></p>
+      <ul id="coach-tips" class="tips"></ul>
+      <details id="coach-how" class="how">
+        <summary>How the Coach got these</summary>
+        <ol id="coach-steps" class="steps"></ol>
+        <p id="coach-steps-empty" class="hint" hidden>The Coach did not look up any figures.</p>
+        <p id="coach-verification" class="verification"></p>
+      </details>
+    </section>
+
     <section id="review" aria-labelledby="h-review" hidden>
       <h2 id="h-review">4. Needs review</h2>
       <p id="review-intro"></p>
@@ -101,7 +115,7 @@
       <div id="answer-box" hidden>
         <div id="warning" class="warning" role="alert" hidden></div>
         <p id="answer" class="answer"></p>
-        <details id="how" open>
+        <details id="how" class="how" open>
           <summary>How the agent got this answer</summary>
           <ol id="steps" class="steps"></ol>
           <p id="steps-empty" class="hint" hidden>The agent answered without looking up any figures.</p>

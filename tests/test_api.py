@@ -618,3 +618,84 @@ def test_the_running_total_is_not_part_of_what_categorising_sends(monkeypatch):
     user_state.record_month("2025-08", D("123.45"))
     analyse(OCT_CSV)
     assert "123.45" not in json.dumps(sent)
+
+
+# ---------------------------------------------------------------- the Coach
+
+TIPS = [{"title": "Fewer deliveries", "detail": "GLOVO ORDER cost 56.80.", "saving": "18.93"},
+        {"title": "Invented", "detail": "Cancel something.", "saving": "150.00"}]
+
+
+def analyse_with_coach(monkeypatch, labels, replies=None, csv=SEPT_CSV):
+    fake_categoriser(monkeypatch, model_answer(labels))
+    calls = fake_agent(monkeypatch, replies or [tool_call("habit_cost"), text(json.dumps(TIPS))])
+    return analyse(csv), calls
+
+
+def test_analyse_returns_the_coach_tips_and_steps(monkeypatch, labels):
+    r, calls = analyse_with_coach(monkeypatch, labels)
+    assert r.status_code == 200
+    assert len(calls) == 2                                   # one Coach run
+    c = r.json()["coach"]
+    assert c["tips"] == [{**TIPS[0], "unverified_numbers": [], "saving_has_amount": True},
+                         {**TIPS[1], "unverified_numbers": ["150.00"], "saving_has_amount": True}]
+    assert c["steps"] == [{"step": 1, "tool": "habit_cost", "arguments": {}, "label": "habit_cost",
+                           "summary": "3 merchants seen three or more times", "ok": True}]
+    assert c["finished"] is True and c["error"] is None
+    assert c["unverified_numbers"] == ["150.00"] and c["numbers_checked"] == 3
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("secret-detail"), ConnectionError("secret-detail")])
+def test_a_coach_failure_keeps_the_analysis(monkeypatch, labels, failure):
+    fake_categoriser(monkeypatch, model_answer(labels))
+
+    def boom(messages, tools):
+        raise failure
+    monkeypatch.setattr(llm, "chat_with_tools", boom)
+    r = analyse()
+    assert r.status_code == 200
+    assert row(r.json(), "Groceries")["actual"] == "208.10"
+    c = r.json()["coach"]
+    assert c["tips"] == [] and c["steps"] == [] and c["error"]
+    assert "secret-detail" not in json.dumps(r.json())
+    assert memory()["months"] == 1
+
+
+def test_failed_categorisation_never_starts_the_coach(monkeypatch):
+    calls = fake_agent(monkeypatch, [])
+
+    def boom(descriptions, categories):
+        raise ConnectionError("down")
+    monkeypatch.setattr(llm, "categorise_with_model", boom)
+    assert analyse().status_code == 502
+    assert calls == []
+
+
+def test_review_does_not_run_the_coach_again(monkeypatch, labels):
+    _, calls = analyse_with_coach(monkeypatch, labels)
+    r = review(9, "Shopping")
+    assert r.status_code == 200 and "coach" not in r.json()
+    assert len(calls) == 2
+
+
+def test_the_coach_sees_no_personal_data_dates_or_history(monkeypatch):
+    user_state.record_month("2025-08", D("123.45"))
+    monkeypatch.setattr(llm, "categorise_with_model",
+                        lambda descriptions, categories: model_answer(["Other"] * len(descriptions)))
+    everything = ["habit_cost", "totals_by_category", "variance", "savings", "needs_review_items"]
+    asks = [{"id": n, "name": n, "arguments": "{}"} for n in everything]
+    asks.append({"id": "list", "name": "list_transactions", "arguments": '{"category": "Other"}'})
+    calls = fake_agent(monkeypatch, [{"content": None, "tool_calls": asks}, text("[]")])
+    assert analyse(PRIVATE_CSV, BUDGET).status_code == 200
+    sent = json.dumps(calls).upper()
+    assert "[NAME]" in sent                                  # the tools did return the lines
+    for secret in ["ROSSI", "BIANCHI", "VERDI", "IT60X0542811101000000123456", "5555555555554444",
+                   "BNCNNA90A41F205Q", "EXAMPLE.COM", "2025-", "123.45", "SAVED_SO_FAR", "BY_MONTH"]:
+        assert secret not in sent, secret
+
+
+def test_page_has_the_coach_under_the_chart():
+    page = client.get("/").text
+    assert page.index('id="chart"') < page.index("Your Coach") < page.index('id="review"')
+    assert "How the Coach got these" in page
+    assert "For categorising, amounts and dates are never sent" in page
