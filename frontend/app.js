@@ -2,7 +2,7 @@
 // Every figure shown comes from the API (computed in Python); this file only displays it.
 "use strict";
 
-// Starting budget for a student in Milan (EUR per month). Rough estimates; the user edits them.
+// Starting budget for a student in Milan (euros per month). Rough estimates; the user edits them.
 const BUDGET_DEFAULTS = [
   ["Rent", "520"],          // a room in a shared flat
   ["Groceries", "250"],
@@ -20,6 +20,14 @@ function el(tag, props = {}, text = "") {
   Object.assign(node, props);
   if (text !== "") node.textContent = text; // textContent only: statement text is untrusted
   return node;
+}
+
+function euros(text) {
+  // Display only, for text written by the AI: the currency code, before or after, becomes "12.50 €".
+  return text
+    .replace(/\bEUR\b\s?(-?\d(?:[\d.,]*\d)?)/g, "$1 \u20ac")
+    .replace(/(\d)\s?EUR\b/g, "$1 \u20ac")
+    .replace(/\bEUR\b/g, "\u20ac");
 }
 
 function setStatus(message, isError = false) {
@@ -216,13 +224,11 @@ function renderReview(data) {
   list.replaceChildren();
   $("review").hidden = false;
   if (nr.items.length === 0) {
-    $("review-intro").textContent = "Nothing to review: every transaction has a category.";
+    $("review-intro").textContent = "Nothing to review.";
     return;
   }
   $("review-intro").textContent =
-    `${nr.items.length} transaction(s) could not be categorised reliably (${nr.spend} in total). ` +
-    "They are not in the table above but are counted as spending in your savings. " +
-    "Pick the right category for each one.";
+    `${plural(nr.items.length, "transaction")}, ${nr.spend} \u20ac in total`;
   for (const item of nr.items) {
     const li = el("li", { className: "review-item" });
     const what = el("div", { className: "what" });
@@ -268,8 +274,6 @@ function renderSaved(memory) {
   const amount = el("span", { className: memory.saved_so_far.startsWith("-") ? "negative" : "" },
                     `${fmt2(memory.saved_so_far)} \u20ac`);
   line.append("Saved so far: ", amount, ` over ${plural(memory.months, "month")}`);
-  $("saved-hint").textContent =
-    `This statement counts as ${memory.month}. Uploading it again replaces it; it is never added twice.`;
 }
 
 function fillBudget(budget) {
@@ -297,6 +301,7 @@ async function resetData() {
       input.value = BUDGET_DEFAULTS.find(([category]) => category === input.dataset.category)[1];
     }
     for (const id of ["results", "coach", "review"]) $(id).hidden = true;
+    $("coach-detail").close();
     resetChat();
     renderMemory(memory);
     setStatus("Your saved data was deleted.");
@@ -317,6 +322,24 @@ function render(data) {
 
 let previewToken = 0; // ignore answers for a file the user has already replaced
 
+let previewShowAll = false; // by default only the rows where something was masked
+
+function showPreviewRows() {
+  const rows = [...$("preview-rows").children];
+  for (const tr of rows) tr.hidden = !previewShowAll && !tr.classList.contains("masked");
+  $("preview-table").hidden = rows.every((tr) => tr.hidden);
+  const masked = rows.filter((tr) => tr.classList.contains("masked")).length;
+  const toggle = $("preview-toggle");
+  toggle.hidden = masked === rows.length; // nothing more to show
+  toggle.textContent = previewShowAll ? "Show masked only" : `Show all ${rows.length}`;
+  toggle.setAttribute("aria-expanded", String(previewShowAll));
+}
+
+function togglePreview() {
+  previewShowAll = !previewShowAll;
+  showPreviewRows();
+}
+
 function renderPreview(data) {
   const rows = $("preview-rows");
   rows.replaceChildren();
@@ -332,6 +355,8 @@ function renderPreview(data) {
     data.masked_count === 0
       ? `${data.rows.length} descriptions. Nothing needed masking.`
       : `${data.rows.length} descriptions; personal data was masked in ${data.masked_count} of them.`;
+  previewShowAll = false; // every new file starts with the masked rows only
+  showPreviewRows();
   $("preview").hidden = false;
 }
 
@@ -348,7 +373,7 @@ async function onFileChosen() {
     if (token !== previewToken) return;
     renderPreview(data);
     button.disabled = false;
-    setStatus("Check what is sent to the AI above, set your budget, then click Analyse.");
+    setStatus("Ready to analyse.");
   } catch (e) {
     if (token === previewToken) setStatus(e.message, true);
   }
@@ -393,54 +418,131 @@ async function assign(id, category, button) {
   }
 }
 
-function verificationText(data) {
-  const prefix = "Numbers checked against tool results: ";
-  if (!data.finished) return prefix + "not checked, the agent did not finish";
-  if (data.unverified_numbers.length > 0) return prefix + "not verified: " + data.unverified_numbers.join(", ");
-  if (data.numbers_checked === 0) return prefix + "no numbers in this answer";
-  return prefix + "all verified";
+// ---- the number check, shown as a badge -------------------------------------
+
+function badge(ok, detail) {
+  // The tooltip says what "verified" means, or which figures failed the check.
+  return el("span", { className: ok ? "badge ok" : "badge unverified", title: detail },
+            ok ? "✓ verified" : "⚠ unverified numbers");
 }
 
-function renderHow(data, parts) {
-  // The agent's steps and the number check, for an answer or for the Coach.
-  const { list, empty, verification } = parts;
-  list.replaceChildren();
-  for (const step of data.steps) {
-    const li = el("li", { className: step.ok ? "" : "failed" });
-    li.append(el("code", {}, step.label), " \u2192 ", el("span", {}, step.summary));
-    list.append(li);
-  }
-  empty.hidden = data.steps.length > 0;
-  verification.textContent = verificationText(data);
-  verification.classList.toggle("bad", !data.finished || data.unverified_numbers.length > 0);
+function unverifiedDetail(numbers) {
+  return `Not found in your data: ${numbers.join(", ")}`;
 }
+
+const VERIFIED_DETAIL = "Every number appears in the agent's tool results";
 
 // ---- the Coach -------------------------------------------------------------
 
-function tipCard(tip) {
-  const flagged = tip.unverified_numbers.length > 0 || !tip.saving_has_amount;
-  const li = el("li", { className: flagged ? "tip flagged" : "tip" });
-  const saving = tip.saving_has_amount && !/[\u20ac]|EUR/i.test(tip.saving)
-    ? `${tip.saving} \u20ac` : tip.saving;
-  li.append(el("h3", {}, tip.title), el("p", {}, tip.detail),
-            el("p", { className: "saving" }, `Would save: ${saving}`));
-  if (tip.unverified_numbers.length > 0) {
-    li.append(el("p", { className: "warning" },
-      `Not verified against your data: ${tip.unverified_numbers.join(", ")}. Treat with caution.`));
-  }
-  if (!tip.saving_has_amount) {
-    li.append(el("p", { className: "warning" }, "No saving amount was given."));
-  }
+const VERDICTS = {
+  "doing well": { label: "Doing well", css: "verdict-good" },
+  "watch": { label: "Watch", css: "verdict-watch" },
+  "over": { label: "Over", css: "verdict-over" },
+};
+
+function flag(item) {
+  // A warning on the item itself; the one "verified" badge belongs to the whole section.
+  return item.unverified_numbers.length > 0
+    ? badge(false, unverifiedDetail(item.unverified_numbers)) : null;
+}
+
+function sectionBadge(coach) {
+  if (coach.unverified_numbers.length > 0) return badge(false, unverifiedDetail(coach.unverified_numbers));
+  const checked = coach.numbers_checked > 0 || coach.cards.some((c) => c.ideas.length > 0);
+  return checked ? badge(true, VERIFIED_DETAIL) : null; // nothing from the AI: no badge
+}
+
+function savingText(idea) {
+  // The figures come from Python (challenge_saving), never from the AI's text.
+  return `One ${idea.unit} less a month saves ${idea.saving} \u20ac, about ${idea.per_year} \u20ac a year.`;
+}
+
+function figures(card) {
+  return `${fmt2(card.actual)} \u20ac of ${fmt2(card.budget)} \u20ac`;
+}
+
+function progressBar(card) {
+  // Geometry only: the share of the budget used, capped at a full bar.
+  const spent = chartNumber(card.actual);
+  const budget = chartNumber(card.budget);
+  const share = budget > 0 ? Math.min(1, spent / budget) : (spent > 0 ? 1 : 0);
+  const bar = el("span", { className: "card-bar" });
+  bar.setAttribute("aria-hidden", "true"); // the figures above say the same
+  const fill = el("span", { className: "card-fill" });
+  fill.style.width = `${round2(share * 100)}%`;
+  bar.append(fill);
+  return bar;
+}
+
+function coachCard(card) {
+  const verdict = VERDICTS[card.verdict];
+  const button = el("button", { type: "button", className: `coach-card ${verdict.css}` });
+  button.setAttribute("aria-haspopup", "dialog");
+  // spans only: a button may not contain paragraphs or headings
+  const top = el("span", { className: "card-top" });
+  top.append(el("span", { className: "card-title" }, card.category),
+             el("span", { className: "verdict-label" }, verdict.label));
+  button.append(top, el("span", { className: "card-figures" }, figures(card)), progressBar(card));
+  if (card.analysis) button.append(el("span", { className: "card-line" }, euros(card.analysis)));
+  const warning = flag(card);
+  if (warning) button.append(warning);
+  button.addEventListener("click", () => openDetail(card));
+  const li = el("li");
+  li.append(button);
   return li;
+}
+
+function openDetail(card) {
+  const verdict = VERDICTS[card.verdict];
+  $("detail-title").textContent = card.category;
+  $("detail-status").className = `detail-status ${verdict.css}`;
+  $("detail-status").textContent = `${verdict.label}: ${figures(card)}`;
+
+  const merchants = card.merchants.map((g) => {
+    const li = el("li");
+    li.append(el("span", {}, `${g.merchant}: ${plural(g.count, g.unit)}`),
+              el("span", { className: "num" }, `${g.total} \u20ac`));
+    return li;
+  });
+  if (merchants.length === 0) merchants.push(el("li", {}, "No spending in this category."));
+  $("detail-merchants").replaceChildren(...merchants);
+
+  const ideas = card.ideas.map((idea) => {
+    const li = el("li");
+    li.append(el("p", {}, euros(idea.action)),
+              el("p", { className: "saving" }, `${idea.merchant}. ${savingText(idea)}`));
+    const warning = flag(idea);
+    if (warning) li.append(warning);
+    return li;
+  });
+  if (ideas.length === 0) {
+    ideas.push(el("li", {}, "No saving ideas to show. Only repeat merchants where one purchase " +
+                            "fewer saves at least 5 \u20ac a month are suggested."));
+  }
+  $("detail-ideas").replaceChildren(...ideas);
+  $("detail-caveat").hidden = card.ideas.length === 0;
+  $("coach-detail").showModal();
 }
 
 function renderCoach(coach) {
   $("coach-stale").hidden = true;
   $("coach-error").hidden = !coach.error;
   $("coach-error").textContent = coach.error || "";
-  $("coach-tips").replaceChildren(...coach.tips.map(tipCard));
-  renderHow(coach, { list: $("coach-steps"), empty: $("coach-steps-empty"),
-                     verification: $("coach-verification") });
+  const check = sectionBadge(coach);
+  $("coach-check").replaceChildren(...(check ? [check] : []));
+  const summary = $("coach-summary");
+  summary.replaceChildren();
+  summary.hidden = !coach.summary;
+  if (coach.summary) {
+    for (const [label, line] of [["Doing well", coach.summary.good], ["Main fix", coach.summary.fix]]) {
+      const p = el("p");
+      p.append(el("strong", {}, `${label}: `), euros(line));
+      summary.append(p);
+    }
+    const warning = flag(coach.summary);
+    if (warning) summary.append(warning);
+  }
+  $("coach-cards").replaceChildren(...coach.cards.map(coachCard));
   $("coach").hidden = false;
 }
 
@@ -489,27 +591,15 @@ function resetChat() {
 }
 
 function showAnswer(reply, data) {
-  let answer = data.answer;
-  const parts = [];
-  if (data.warning) {
-    // The server puts the warning in the first paragraph, then the original answer.
-    const [first, ...rest] = data.answer.split("\n\n");
-    const warning = rest.length > 0
-      ? `${first} Treat these figures with caution.`
-      : `Some numbers could not be verified: ${data.unverified_numbers.join(", ")}. Treat them with caution.`;
-    answer = rest.length > 0 ? rest.join("\n\n") : data.answer;
-    parts.push(el("div", { className: "warning", role: "alert" }, warning));
+  // The server puts its warning in the first paragraph; the badge replaces it.
+  const [, ...rest] = data.answer.split("\n\n");
+  const answer = data.warning && rest.length > 0 ? rest.join("\n\n") : data.answer;
+  const parts = [el("p", { className: "answer" }, euros(answer))];
+  if (data.unverified_numbers.length > 0) {
+    parts.push(badge(false, unverifiedDetail(data.unverified_numbers)));
+  } else if (data.finished && data.numbers_checked > 0) {
+    parts.push(badge(true, VERIFIED_DETAIL)); // no badge when there was nothing to check
   }
-  const how = el("details", { className: "how", open: true });
-  const howParts = {
-    list: el("ol", { className: "steps" }),
-    empty: el("p", { className: "hint" }, "The agent answered without looking up any figures."),
-    verification: el("p", { className: "verification" }),
-  };
-  how.append(el("summary", {}, "How the agent got this answer"),
-             howParts.list, howParts.empty, howParts.verification);
-  renderHow(data, howParts);
-  parts.push(el("p", { className: "answer" }, answer), how);
   reply.replaceChildren(...parts);
 }
 
@@ -550,6 +640,7 @@ for (const button of document.querySelectorAll(".example")) {
     $("question").focus();
   });
 }
+$("detail-close").addEventListener("click", () => $("coach-detail").close());
 $("chat-toggle").addEventListener("click", () => setChatOpen($("chat-panel").hidden));
 $("chat-close").addEventListener("click", () => setChatOpen(false));
 $("chat-panel").addEventListener("keydown", (event) => {
@@ -560,5 +651,6 @@ buildBudgetForm();
 loadMemory();
 $("reset-btn").addEventListener("click", resetData);
 $("file").addEventListener("change", onFileChosen);
+$("preview-toggle").addEventListener("click", togglePreview);
 $("budget-form").addEventListener("submit", analyse);
 $("ask-form").addEventListener("submit", ask);

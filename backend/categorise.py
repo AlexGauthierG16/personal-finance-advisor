@@ -80,6 +80,7 @@ def parse_model_answer(raw, n: int) -> list[str]:
 # Categories that only make sense for money going out. "Other" and the transfer category
 # are sign-neutral (a refund of unknown origin, money coming back from savings).
 EXPENSE_CATEGORIES = ("Rent", "Groceries", "Eating out", "Transport", "Subscriptions", "Shopping")
+BUDGET_CATEGORIES = EXPENSE_CATEGORIES + ("Other",)  # the categories the user budgets for
 
 
 def check_signs(labels, transactions) -> list[str]:

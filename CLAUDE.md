@@ -4,7 +4,7 @@
 - We help students understand their spending: the model categorises bank transactions, Python computes and verifies every number.
 - User: a student with one or more bank statements (CSV) who wants to compare monthly spending with a budget, without manual entry.
 - Done by 26 Nov: import statements, confirm a monthly budget, categorise transactions, show verified totals and budget variances, flag uncertain items for review.
-- "Your Coach": after each analysis the agent writes 4-5 tips from the user's own numbers, each with a saving; unverified numbers are flagged.
+- "Your Coach": after each analysis the agent writes two summary lines and, per budget category, one sentence and saving ideas; each category has a card (doing well / watch / over) and a detail panel with merchant groups. Unverified numbers are flagged. There is no challenges section.
 
 ## How to run it
 - Create venv: `python3 -m venv .venv`
@@ -21,8 +21,8 @@
 - `backend/privacy.py`: masks personal data (IBAN, card, codice fiscale, email, phone, names after transfer words) in descriptions before anything goes to the model.
 - `backend/user_state.py`: local single-user memory in `data/user_state.json` (gitignored): the last budget and the savings of each analysed month. Only main.py uses it.
 - `backend/categorise.py`: gets categories from llm.py and validates the structured output.
-- `backend/analysis.py`: all totals, variances, savings and repeat-merchant costs (`habit_cost`), in code.
-- `backend/agent.py`: runs the tool-calling loop (max 5 steps) and executes the tools that wrap analysis.py; the API call itself is in llm.py. The same loop answers questions and runs the Coach (`coach()`, fixed request, JSON tips, same number check). Every `/api/analyse` therefore makes extra model calls (up to 5).
+- `backend/analysis.py`: all totals, variances, savings, repeat-merchant costs (`habit_cost`), merchant groups, saving options (`challenge_saving`) and category verdicts, in code. Verdict: over = above budget; watch = 90-100% used (never Rent); else doing well.
+- `backend/agent.py`: runs the tool-calling loop (max 5 steps) and executes the tools that wrap analysis.py; the API call itself is in llm.py. The same loop answers questions and runs the Coach (`coach()`, fixed request, structured JSON, same number check). The model never supplies a saving or a verdict: it names a merchant and an action, and Python attaches the figures. Every `/api/analyse` therefore makes extra model calls (up to 5).
 - `frontend/`: plain HTML, CSS and JavaScript, no framework.
 - `data/`: synthetic sample statements only.
 - `eval/`: `run_eval.py` runs the model 3 times on each of two sets (easy: sample_sept, realistic: demo_nov) and compares it with the hand labels, reporting the sets separately.

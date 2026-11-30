@@ -175,7 +175,7 @@ def test_system_prompt_rules_and_tools(monkeypatch, sept):
     assert all(c in prompt for c in CATEGORIES)
     names = [t["function"]["name"] for t in tools]
     assert names == ["totals_by_category", "variance", "savings", "needs_review_items", "list_transactions",
-                     "habit_cost"]
+                     "habit_cost", "challenge_saving"]
     enum = next(t for t in tools if t["function"]["name"] == "list_transactions")["function"]["parameters"]["properties"]["category"]["enum"]
     assert tuple(enum) == CATEGORIES
 
@@ -458,106 +458,222 @@ def test_habit_cost_tool_result(monkeypatch, sept):
     fake = FakeModel(monkeypatch, [ask([call("habit_cost")]), say("ok")])
     (step,) = steps_of(run(sept))
     (res,) = tool_results(fake.calls[1][0])
-    assert res["habits"][2] == {"merchant": "GLOVO ORDER", "count": 3, "total": "56.80",
+    assert res["habits"][2] == {"merchant": "GLOVO", "count": 3, "total": "56.80",
                                 "average": "18.93", "per_year": "681.60"}
     assert len(res["habits"]) == 3
     assert not any(ch.isdigit() for ch in res["note"])     # a digit here would count as verified
     assert step["summary"] == "3 merchants seen three or more times" and step["ok"]
 
 
-# --- the Coach: the same loop with a fixed request, JSON tips, the same number check ---
+# --- challenge_saving as a tool, and the verdict in variance ---
 
-def tip(title="Fewer deliveries", detail="You ordered 3 times from GLOVO ORDER.", saving="18.93"):
-    return {"title": title, "detail": detail, "saving": saving}
+def test_challenge_saving_tool_result(monkeypatch, sept):
+    fake = FakeModel(monkeypatch, [ask([call("challenge_saving")]), say("ok")])
+    (step,) = steps_of(run(sept))
+    (res,) = tool_results(fake.calls[1][0])
+    assert res["options"][2] == {"category": "Eating out", "merchant": "GLOVO", "purchases": 3,
+                                 "saving_per_month": "18.93", "saving_per_year": "227.16"}
+    assert not any(ch.isdigit() for ch in res["note"])
+    assert step["summary"] == "5 saving options" and step["ok"]        # one is under 5 a month
 
 
-def coach(monkeypatch, sept, final, tools=("habit_cost",)):
+def test_variance_result_carries_the_python_verdict(monkeypatch, sept):
+    fake = FakeModel(monkeypatch, [ask([call("variance")]), say("ok")])
+    run(sept)
+    (res,) = tool_results(fake.calls[1][0])
+    assert res["status"]["Groceries"] == "over"
+    assert res["status"]["Eating out"] == "doing well"   # 107.80 of 120.00 is 89.8%
+    assert res["status"]["Rent"] == "doing well"         # exactly on budget, but rent
+
+
+# --- the Coach: the same loop with a fixed request, a structured analysis, the same number check ---
+
+CATEGORY_ORDER = ["Rent", "Groceries", "Eating out", "Transport", "Subscriptions", "Shopping", "Other"]
+
+
+def idea(merchant="GLOVO", action="Order one delivery less.", **extra):
+    return {"merchant": merchant, "action": action, **extra}
+
+
+def entry(category="Eating out", analysis="Eating out was 107.80.", ideas=None):
+    return {"category": category, "analysis": analysis,
+            "ideas": [idea()] if ideas is None else ideas}
+
+
+def reply(*entries, good="Rent is on budget.", fix="Groceries are 8.10 over."):
+    return json.dumps({"good": good, "fix": fix, "categories": list(entries) or [entry()]})
+
+
+def coach(monkeypatch, sept, final, tools=("variance", "challenge_saving")):
     script = [ask([call(name, id=name) for name in tools])] if tools else []
     script.append(say(final))
     fake = FakeModel(monkeypatch, script)
-    txs, labels = sept
-    return agent.coach(txs, labels, BUDGET), fake
+    return agent.coach(*sept, BUDGET), fake
+
+
+def card(result, category):
+    return next(c for c in result.cards if c["category"] == category)
 
 
 def test_coach_uses_the_same_loop_with_a_fixed_request(monkeypatch, sept):
-    result, fake = coach(monkeypatch, sept, json.dumps([tip()] * 4))
+    result, fake = coach(monkeypatch, sept, reply())
     messages, tools = fake.calls[0]
     assert messages == [{"role": "system", "content": agent.SYSTEM_PROMPT},
                         {"role": "user", "content": agent.COACH_REQUEST}]
     assert tools == agent.TOOLS
-    assert [c["name"] for c in result.tool_calls] == ["habit_cost"]
+    assert [c["name"] for c in result.tool_calls] == ["variance", "challenge_saving"]
     assert result.finished and result.error is None
-    assert result.tips == [{**tip(), "unverified_numbers": [], "saving_has_amount": True}] * 4
-    assert result.numbers_checked == 2 and result.unverified_numbers == []
 
 
 def test_coach_request_states_the_rules():
     r = agent.COACH_REQUEST
-    for needed in ["4-5", "own numbers", "this month", "saving", "investment", "generic",
-                   "JSON", "title", "detail", "arithmetic", "sentence"]:
+    for needed in ["variance", "habit_cost", "challenge_saving", "JSON", "good", "fix", "analysis",
+                   "ideas", "merchant", "action", "one sentence", "status", "furthest over budget",
+                   "this month", "exactly one fewer", "investment", "generic", "arithmetic",
+                   "Do not write any saving"] + CATEGORY_ORDER:
         assert needed in r, needed
 
 
-def test_coach_accepts_json_in_a_code_fence(monkeypatch, sept):
-    result, _ = coach(monkeypatch, sept, "```json\n" + json.dumps([tip()]) + "\n```")
-    assert len(result.tips) == 1 and result.error is None
+def test_coach_has_a_card_for_every_budget_category_with_python_figures(monkeypatch, sept):
+    result, _ = coach(monkeypatch, sept, reply(entry(), entry("Fun money"), entry("Income")))
+    assert [c["category"] for c in result.cards] == CATEGORY_ORDER
+    e = card(result, "Eating out")
+    assert (e["actual"], e["budget"], e["variance"], e["verdict"]) == ("107.80", "120.00", "-12.20", "doing well")
+    assert e["merchants"][0] == {"merchant": "GLOVO", "count": 3, "unit": "order", "total": "56.80"}
+    assert e["analysis"] == "Eating out was 107.80."
+    assert card(result, "Rent")["analysis"] is None and card(result, "Rent")["ideas"] == []
+    assert card(result, "Groceries")["verdict"] == "over"
+    assert result.summary["good"] == "Rent is on budget." and result.summary["fix"] == "Groceries are 8.10 over."
 
 
-def test_coach_flags_the_invented_number_on_the_right_tip(monkeypatch, sept):
-    tips = [tip(), tip(title="Cook more", detail="Skip two orders.", saving="37.86")]
-    result, _ = coach(monkeypatch, sept, json.dumps(tips))
-    assert [t["unverified_numbers"] for t in result.tips] == [[], ["37.86"]]
-    assert result.unverified_numbers == ["37.86"]
-
-
-@pytest.mark.parametrize("field", ["title", "detail", "saving"])
-def test_coach_checks_every_field(monkeypatch, sept, field):
-    result, _ = coach(monkeypatch, sept, json.dumps([tip(**{field: "150. euros"})]))
-    assert result.tips[0]["unverified_numbers"] == ["150"]
-
-
-def test_coach_request_numbers_do_not_count_as_verified(monkeypatch, sept):
-    # the request says "4-5 tips"; with no tool call, neither number comes from the data
-    result, _ = coach(monkeypatch, sept, json.dumps([tip(detail="Do it 4 times.", saving="5")]), tools=())
-    assert result.tips[0]["unverified_numbers"] == ["4", "5"]
-
-
-def test_coach_marks_a_saving_without_an_amount(monkeypatch, sept):
-    result, _ = coach(monkeypatch, sept, json.dumps([tip(saving="quite a lot")]))
-    assert result.tips[0]["saving_has_amount"] is False
-
-
-def test_coach_json_numbers_keep_their_written_text(monkeypatch, sept):
-    final = '[{"title": "t", "detail": "d", "saving": 56.80}, {"title": "t", "detail": "d", "saving": 3}]'
-    result, _ = coach(monkeypatch, sept, final)
-    assert [t["saving"] for t in result.tips] == ["56.80", "3"]
+def test_python_attaches_the_saving_and_ignores_the_models(monkeypatch, sept):
+    sent = idea("glovo", saving="999.00", per_year="1.00")
+    result, _ = coach(monkeypatch, sept, reply(entry(ideas=[sent])))
+    assert card(result, "Eating out")["ideas"] == [{
+        "merchant": "GLOVO", "action": "Order one delivery less.", "count": 3, "unit": "order",
+        "saving": "18.93", "per_year": "227.16", "unverified_numbers": [], "numbers_checked": 0}]
     assert result.unverified_numbers == []
 
 
-@pytest.mark.parametrize("final", [
-    "Here are some tips.", '{"tips": []}', "[]", '["a tip"]', '[{"title": "t", "detail": "d"}]',
-    '[{"title": "", "detail": "d", "saving": "1"}]', '[{"title": "t", "detail": "d", "saving": true}]',
-    '[{"title": "t", "detail": "d", "saving": null}]', '[{"title": "t", "detail": "d", "saving": NaN}]',
-])
-def test_coach_bad_output_gives_no_tips_and_an_error(monkeypatch, sept, final):
+def test_ideas_that_match_no_saving_option_are_dropped(monkeypatch, sept):
+    ideas = [idea("INVENTED BAR"), idea("BAR LUCE NAVIGLI"),     # one purchase: no option
+             idea("ESSELUNGA MILANO LORENTEGGIO"),               # another category
+             idea(action=""), {"merchant": "GLOVO"}, "junk",
+             idea(), idea(action="Again."), idea("BAR BASSO MILANO", "Skip one coffee.")]
+    result, _ = coach(monkeypatch, sept, reply(entry(ideas=ideas)))
+    assert [(i["merchant"], i["saving"]) for i in card(result, "Eating out")["ideas"]] == [
+        ("GLOVO", "18.93"), ("BAR BASSO MILANO", "11.75")]
+
+
+def test_at_most_three_ideas_per_card(monkeypatch):
+    from datetime import date
+    from backend.parser import Transaction
+    txs = [Transaction(date(2025, 1, 1), name, D("-6.00")) for name in "ABCD" for _ in range(2)]
+    FakeModel(monkeypatch, [say(reply(entry(ideas=[idea(n, "Skip one.") for n in "ABCD"])))])
+    result = agent.coach(txs, ["Eating out"] * 8, BUDGET)
+    assert [i["merchant"] for i in card(result, "Eating out")["ideas"]] == ["A", "B", "C"]
+
+
+def test_invented_numbers_are_flagged_where_they_are(monkeypatch, sept):
+    final = reply(entry(analysis="You spent 777.00.", ideas=[idea(action="Skip 55 orders.")]),
+                  entry("Groceries", "Groceries cost 208.10.", ideas=[]), fix="Save 888 now.")
     result, _ = coach(monkeypatch, sept, final)
-    assert result.tips == [] and "format" in result.error
+    e = card(result, "Eating out")
+    assert e["unverified_numbers"] == ["777.00"] and e["ideas"][0]["unverified_numbers"] == ["55"]
+    g = card(result, "Groceries")
+    assert g["unverified_numbers"] == [] and g["numbers_checked"] == 1
+    assert result.summary["unverified_numbers"] == ["888"]
+    assert result.unverified_numbers == ["888", "777.00", "55"]
+    assert result.numbers_checked == 4
 
 
-def test_coach_drops_bad_items_and_keeps_at_most_five(monkeypatch, sept):
-    items = ["junk"] + [tip(title=f"Tip {c}") for c in "abcdefg"]
-    result, _ = coach(monkeypatch, sept, json.dumps(items))
-    assert [t["title"] for t in result.tips] == ["Tip a", "Tip b", "Tip c", "Tip d", "Tip e"]
+def test_coach_request_numbers_do_not_count_as_verified(monkeypatch, sept):
+    monkeypatch.setattr(agent, "COACH_REQUEST", "Write about 41 and 43.")
+    result, _ = coach(monkeypatch, sept, reply(entry(analysis="41 and 43."), good="ok", fix="ok"), tools=())
+    assert card(result, "Eating out")["unverified_numbers"] == ["41", "43"]
+
+
+def test_coach_accepts_json_in_a_code_fence(monkeypatch, sept):
+    result, _ = coach(monkeypatch, sept, "```json\n" + reply() + "\n```")
+    assert result.error is None and card(result, "Eating out")["ideas"]
+
+
+def assert_python_cards_only(result):
+    assert result.summary is None and result.error
+    assert [c["category"] for c in result.cards] == CATEGORY_ORDER
+    assert all(c["analysis"] is None and c["ideas"] == [] for c in result.cards)
+    assert card(result, "Groceries")["actual"] == "208.10" and card(result, "Groceries")["merchants"]
+
+
+@pytest.mark.parametrize("final", [
+    "Here is my advice.", "[]", "{}", '{"good": "a", "fix": "b"}',
+    '{"good": "", "fix": "b", "categories": []}', '{"good": 1, "fix": null, "categories": []}',
+    '{"good": "a", "fix": "b", "categories": {}}', '{"good": NaN, "fix": "b", "categories": []}',
+])
+def test_coach_bad_output_keeps_the_python_cards(monkeypatch, sept, final):
+    result, _ = coach(monkeypatch, sept, final)
+    assert_python_cards_only(result)
+    assert "format" in result.error
 
 
 def test_coach_step_limit(monkeypatch, sept):
     fake = FakeModel(monkeypatch, lambda n: ask([call("savings", id=f"c{n}")]))
     result = agent.coach(*sept, BUDGET)
     assert len(fake.calls) == agent.MAX_STEPS
-    assert result.finished is False and result.tips == [] and "steps" in result.error
+    assert result.finished is False and "steps" in result.error
     assert len(result.tool_calls) == agent.MAX_STEPS
+    assert_python_cards_only(result)
 
 
 def test_coach_empty_reply(monkeypatch, sept):
     result, _ = coach(monkeypatch, sept, "")
-    assert result.finished is False and result.tips == [] and "empty" in result.error
+    assert result.finished is False and "empty" in result.error
+    assert_python_cards_only(result)
+
+
+# --- the card sentence, and which ideas come first ---
+
+def test_variance_result_names_each_categorys_top_merchants(monkeypatch, sept):
+    fake = FakeModel(monkeypatch, [ask([call("variance")]), say("ok")])
+    run(sept)
+    (res,) = tool_results(fake.calls[1][0])
+    assert res["top_merchants"]["Eating out"] == [
+        {"merchant": "GLOVO", "transactions": 3, "total": "56.80"},
+        {"merchant": "BAR BASSO MILANO", "transactions": 2, "total": "23.50"},
+        {"merchant": "BAR TICINESE", "transactions": 1, "total": "18.00"}]
+
+
+def test_coach_request_asks_for_a_short_reason_and_the_euro_sign():
+    r = agent.COACH_REQUEST
+    for needed in ["short", "going well or what is not", "why", "top_merchants",
+                   "Do not repeat the spent amount or the budget", "every merchant"]:
+        assert needed in r, needed
+    assert "€" in agent.SYSTEM_PROMPT and "never EUR" in agent.SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize("sentence,shown", [
+    ("Eating out is 107.80 against a 120.00 budget.", False),
+    ("You spent 107,80 of your 120 budget.", False),
+    ("Well managed: 12.20 to spare this month.", True),
+    ("Mostly Glovo orders, 56.80 of it.", True),
+    ("Within your 120.00 budget, mostly Glovo.", True),
+])
+def test_a_card_sentence_that_only_repeats_the_card_is_hidden(monkeypatch, sept, sentence, shown):
+    result, _ = coach(monkeypatch, sept, reply(entry(analysis=sentence)))
+    assert card(result, "Eating out")["analysis"] == (sentence if shown else None)
+
+
+def test_rent_exactly_on_budget_may_name_the_figure_once(monkeypatch, sept):
+    result, _ = coach(monkeypatch, sept, reply(entry("Rent", "Right on your 650.00 budget.", ideas=[])))
+    assert card(result, "Rent")["analysis"] == "Right on your 650.00 budget."
+
+
+def test_ideas_are_ordered_by_the_merchants_impact(monkeypatch, sept):
+    ideas = [idea("BAR BASSO MILANO", "Skip one coffee."), idea()]
+    result, _ = coach(monkeypatch, sept, reply(entry(ideas=ideas)))
+    assert [i["merchant"] for i in card(result, "Eating out")["ideas"]] == ["GLOVO", "BAR BASSO MILANO"]
+
+
+def test_an_idea_under_five_a_month_is_dropped(monkeypatch, sept):
+    result, _ = coach(monkeypatch, sept, reply(entry("Transport", ideas=[idea("ATM MILANO TICKET")])))
+    assert card(result, "Transport")["ideas"] == []

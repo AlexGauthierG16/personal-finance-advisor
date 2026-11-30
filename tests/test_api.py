@@ -622,31 +622,45 @@ def test_the_running_total_is_not_part_of_what_categorising_sends(monkeypatch):
 
 # ---------------------------------------------------------------- the Coach
 
-TIPS = [{"title": "Fewer deliveries", "detail": "GLOVO ORDER cost 56.80.", "saving": "18.93"},
-        {"title": "Invented", "detail": "Cancel something.", "saving": "150.00"}]
+ANALYSIS = {"good": "Rent is on budget.", "fix": "Cancel something worth 150.00.",
+            "categories": [{"category": "Eating out", "analysis": "Eating out was 107.80.",
+                            "ideas": [{"merchant": "GLOVO", "action": "One delivery less."}]}]}
 
 
 def analyse_with_coach(monkeypatch, labels, replies=None, csv=SEPT_CSV):
     fake_categoriser(monkeypatch, model_answer(labels))
-    calls = fake_agent(monkeypatch, replies or [tool_call("habit_cost"), text(json.dumps(TIPS))])
+    both = {"content": None, "tool_calls": [{"id": n, "name": n, "arguments": "{}"}
+                                            for n in ("variance", "challenge_saving")]}
+    calls = fake_agent(monkeypatch, replies or [both, text(json.dumps(ANALYSIS))])
     return analyse(csv), calls
 
 
-def test_analyse_returns_the_coach_tips_and_steps(monkeypatch, labels):
+def card_of(coach_payload, category):
+    return next(c for c in coach_payload["cards"] if c["category"] == category)
+
+
+def test_analyse_returns_the_structured_coach(monkeypatch, labels):
     r, calls = analyse_with_coach(monkeypatch, labels)
     assert r.status_code == 200
     assert len(calls) == 2                                   # one Coach run
     c = r.json()["coach"]
-    assert c["tips"] == [{**TIPS[0], "unverified_numbers": [], "saving_has_amount": True},
-                         {**TIPS[1], "unverified_numbers": ["150.00"], "saving_has_amount": True}]
-    assert c["steps"] == [{"step": 1, "tool": "habit_cost", "arguments": {}, "label": "habit_cost",
-                           "summary": "3 merchants seen three or more times", "ok": True}]
+    assert set(c) == {"summary", "cards", "steps", "finished", "numbers_checked",
+                      "unverified_numbers", "error"}
+    assert c["summary"] == {"good": ANALYSIS["good"], "fix": ANALYSIS["fix"],
+                            "unverified_numbers": ["150.00"], "numbers_checked": 1}
+    assert [x["category"] for x in c["cards"]] == list(main.BUDGET_CATEGORIES)
+    e = card_of(c, "Eating out")
+    assert set(e) == {"category", "verdict", "actual", "budget", "variance", "merchants", "analysis",
+                      "ideas", "unverified_numbers", "numbers_checked"}
+    assert (e["ideas"][0]["saving"], e["ideas"][0]["per_year"]) == ("18.93", "227.16")
+    assert card_of(c, "Groceries")["verdict"] == "over"
+    assert [s["tool"] for s in c["steps"]] == ["variance", "challenge_saving"]
     assert c["finished"] is True and c["error"] is None
-    assert c["unverified_numbers"] == ["150.00"] and c["numbers_checked"] == 3
+    assert c["unverified_numbers"] == ["150.00"]
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("secret-detail"), ConnectionError("secret-detail")])
-def test_a_coach_failure_keeps_the_analysis(monkeypatch, labels, failure):
+def test_a_coach_failure_keeps_the_analysis_and_the_python_cards(monkeypatch, labels, failure):
     fake_categoriser(monkeypatch, model_answer(labels))
 
     def boom(messages, tools):
@@ -656,7 +670,9 @@ def test_a_coach_failure_keeps_the_analysis(monkeypatch, labels, failure):
     assert r.status_code == 200
     assert row(r.json(), "Groceries")["actual"] == "208.10"
     c = r.json()["coach"]
-    assert c["tips"] == [] and c["steps"] == [] and c["error"]
+    assert c["summary"] is None and c["steps"] == [] and c["error"]
+    assert card_of(c, "Groceries")["verdict"] == "over" and card_of(c, "Groceries")["merchants"]
+    assert all(x["analysis"] is None and x["ideas"] == [] for x in c["cards"])
     assert "secret-detail" not in json.dumps(r.json())
     assert memory()["months"] == 1
 
@@ -682,10 +698,11 @@ def test_the_coach_sees_no_personal_data_dates_or_history(monkeypatch):
     user_state.record_month("2025-08", D("123.45"))
     monkeypatch.setattr(llm, "categorise_with_model",
                         lambda descriptions, categories: model_answer(["Other"] * len(descriptions)))
-    everything = ["habit_cost", "totals_by_category", "variance", "savings", "needs_review_items"]
+    everything = ["habit_cost", "challenge_saving", "totals_by_category", "variance", "savings",
+                  "needs_review_items"]
     asks = [{"id": n, "name": n, "arguments": "{}"} for n in everything]
     asks.append({"id": "list", "name": "list_transactions", "arguments": '{"category": "Other"}'})
-    calls = fake_agent(monkeypatch, [{"content": None, "tool_calls": asks}, text("[]")])
+    calls = fake_agent(monkeypatch, [{"content": None, "tool_calls": asks}, text("{}")])
     assert analyse(PRIVATE_CSV, BUDGET).status_code == 200
     sent = json.dumps(calls).upper()
     assert "[NAME]" in sent                                  # the tools did return the lines
@@ -697,8 +714,17 @@ def test_the_coach_sees_no_personal_data_dates_or_history(monkeypatch):
 def test_page_has_the_coach_under_the_chart():
     page = client.get("/").text
     assert page.index('id="chart"') < page.index("Your Coach") < page.index('id="review"')
-    assert "How the Coach got these" in page
     assert "For categorising, amounts and dates are never sent" in page
+
+
+def test_page_has_the_coach_summary_cards_and_detail_dialog():
+    page, script, style = (client.get(u).text for u in ("/", "/app.js", "/style.css"))
+    for part in ['id="coach-summary"', 'id="coach-cards"', '<dialog id="coach-detail"',
+                 'id="detail-merchants"', 'id="detail-ideas"', 'id="detail-close"']:
+        assert part in page, part
+    assert "showModal()" in script and "a year" in script and 'id="coach-tips"' not in page
+    for verdict in ["verdict-good", "verdict-watch", "verdict-over"]:
+        assert "." + verdict in style, verdict
 
 
 # ---------------------------------------------------------------- the chat bubble
@@ -712,5 +738,49 @@ def test_page_has_a_floating_chat_instead_of_the_ask_section():
                  "Am I over budget on eating out?", "What are my biggest expenses?"]:
         assert part in panel, part
     script = client.get("/app.js").text
-    assert '"/api/ask"' in script and "How the agent got this answer" in script
+    assert '"/api/ask"' in script
     assert "Analyse a statement first" in script
+
+
+# ---------------------------------------------------------------- the clean page
+
+def test_page_has_no_explanations_or_agent_steps_only_badges():
+    page, script, style = (client.get(u).text for u in ("/", "/app.js", "/style.css"))
+    for gone in ["How the Coach got these", "How the agent got", "<details", "Starting values",
+                 "Ask about your own spending", "Upload your bank statement", "Columns:",
+                 "Variance = actual", "Written by the AI", "only you see this",
+                 "never added twice", "Pick the right category"]:
+        assert gone not in page + script, gone
+    assert "✓ verified" in script and "⚠ unverified numbers" in script
+    assert page.count('class="note"') == 1                    # the one privacy line
+    note = page[page.index('class="note"'):].split("</p>")[0]
+    assert "amounts and dates are never sent" in note
+    assert "Coach and chat also see" in note and "amounts" in note.split("Coach and chat")[1]
+    assert "52rem" not in style                               # no narrow centred column
+    assert page.index('class="results-grid"') < page.index('id="rows"') < page.index('id="chart"')
+
+
+# ---------------------------------------------------------------- page layout
+
+def test_page_layout_top_row_and_masked_only_preview():
+    page, script, style = (client.get(u).text for u in ("/", "/app.js", "/style.css"))
+    assert "max-width: 1400px" in style and "margin: 0 auto" in style
+    # statement and budget share the first row; the preview comes after it
+    assert (page.index('class="top-grid"') < page.index('id="h-upload"') < page.index('id="h-budget"')
+            < page.index('id="analyse-btn"') < page.index('id="preview"') < page.index('id="results"'))
+    preview = page[page.index('id="preview"'):page.index('id="results"')]
+    assert 'id="preview-toggle"' in preview and 'class="note"' in preview
+    assert "Show all ${" in script
+
+
+# ---------------------------------------------------------------- compact cards, one badge, €
+
+def test_page_coach_has_one_badge_progress_bars_and_the_euro_sign():
+    page, script, style = (client.get(u).text for u in ("/", "/app.js", "/style.css"))
+    assert 'id="coach-check"' in page
+    assert "EUR" not in page
+    with_code = [line.strip() for line in script.splitlines() if "EUR" in line]
+    assert with_code and all(line.startswith(".replace(/") for line in with_code)   # only to replace it
+    assert "card-bar" in script and ".card-bar" in style
+    card_code = script[script.index("function coachCard("):script.index("function openDetail(")]
+    assert "saving" not in card_code.lower() and "idea" not in card_code.lower()

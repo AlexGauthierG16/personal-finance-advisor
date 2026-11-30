@@ -12,14 +12,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend import analysis, categorise, privacy, user_state
-from backend.agent import answer_question, coach, describe_steps, money
-from backend.categorise import CATEGORIES, EXPENSE_CATEGORIES, INCOME, NEEDS_REVIEW
+from backend.agent import answer_question, coach, coach_cards, describe_steps, money
+from backend.categorise import BUDGET_CATEGORIES, CATEGORIES, INCOME, NEEDS_REVIEW
 from backend.parser import parse_csv_text
 
 MAX_CSV_CHARS = 1_000_000
 MAX_ROWS = 300  # one model call per statement; no batching yet
 MAX_QUESTION_CHARS = 1000
-BUDGET_CATEGORIES = EXPENSE_CATEGORIES + ("Other",)
 
 app = FastAPI()
 
@@ -152,18 +151,20 @@ def _remember(save_budget: bool) -> None:
 
 
 def _coach_payload() -> dict:
-    """The Coach's tips for the current analysis. A failure here never fails the analysis."""
+    """The Coach's analysis of the current statement. A failure here never fails the analysis:
+    the cards' figures, verdicts and merchant groups come from Python either way."""
     s = _STATE
-    empty = {"tips": [], "steps": [], "finished": False, "numbers_checked": 0,
-             "unverified_numbers": []}
     try:
         result = coach(s["transactions"], s["labels"], s["budget"])
     except Exception as e:  # the totals are already computed and saved: show them anyway
         logging.warning("Coach failed: %s", type(e).__name__)
-        return {**empty, "error": "The Coach could not run this time. Your figures above are "
-                                  "not affected; click Analyse to try again."}
-    return {"tips": result.tips, "steps": describe_steps(result.tool_calls),
-            "finished": result.finished, "numbers_checked": result.numbers_checked,
+        return {"summary": None, "cards": coach_cards(s["transactions"], s["labels"], s["budget"]),
+                "steps": [], "finished": False, "numbers_checked": 0, "unverified_numbers": [],
+                "error": "The Coach could not run this time. Your figures are not affected; "
+                         "click Analyse to try again."}
+    return {"summary": result.summary, "cards": result.cards,
+            "steps": describe_steps(result.tool_calls), "finished": result.finished,
+            "numbers_checked": result.numbers_checked,
             "unverified_numbers": result.unverified_numbers, "error": result.error}
 
 

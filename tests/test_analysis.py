@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from backend.analysis import (
-    check_totals, habit_cost, needs_review_items, needs_review_total, savings, spend,
+    category_verdict, challenge_saving, check_totals, habit_cost, idea_options, merchant_breakdown, needs_review_items, needs_review_total, savings, spend,
     totals_by_category, transactions_in_category, variance,
 )
 from backend.categorise import CATEGORIES, read_labels
@@ -164,7 +164,7 @@ def test_habit_cost_sept_by_hand(sept):
          "average": D("42.23"), "per_year": D("1520.40")},
         {"merchant": "CARREFOUR EXPRESS MILANO", "count": 3, "total": D("81.40"),
          "average": D("27.13"), "per_year": D("976.80")},
-        {"merchant": "GLOVO ORDER", "count": 3, "total": D("56.80"),
+        {"merchant": "GLOVO", "count": 3, "total": D("56.80"),
          "average": D("18.93"), "per_year": D("681.60")},
     ]
 
@@ -214,10 +214,127 @@ def test_habit_cost_sorts_by_total_then_name():
 
 def test_habit_cost_merchants_are_anonymised():
     (habit,) = habits_of(*[("AMAZON MARIA.VERDI@EXAMPLE.COM CARTA 5555555555554444", "-3.00")] * 3)
-    assert habit["merchant"] == "AMAZON [EMAIL] CARTA [CARD]"
+    assert habit["merchant"] == "AMAZON"
 
 
 def test_habit_cost_label_count_mismatch_raises(sept):
     txs, labels = sept
     with pytest.raises(ValueError):
         habit_cost(txs, labels[:-1])
+
+
+# --- merchant_breakdown: one category's transactions grouped by merchant ---
+
+def test_merchant_breakdown_sept_eating_out_by_hand(sept):
+    assert merchant_breakdown(*sept, "Eating out") == [
+        {"merchant": "GLOVO", "count": 3, "unit": "order", "total": D("56.80")},
+        {"merchant": "BAR BASSO MILANO", "count": 2, "unit": "purchase", "total": D("23.50")},
+        {"merchant": "BAR TICINESE", "count": 1, "unit": "purchase", "total": D("18.00")},
+        {"merchant": "BAR LUCE NAVIGLI", "count": 1, "unit": "purchase", "total": D("9.50")},
+    ]
+
+
+@pytest.mark.parametrize("category", ["Rent", "Groceries", "Eating out", "Transport",
+                                      "Subscriptions", "Shopping", "Other"])
+def test_merchant_breakdown_adds_up_to_the_category_spend(sept, category):
+    groups = merchant_breakdown(*sept, category)
+    assert sum((g["total"] for g in groups), D("0")) == spend(totals_by_category(*sept))[category]
+
+
+def test_merchant_breakdown_nets_a_refund():
+    rows = made(("CASH", "-30.00"), ("SHOP RIMBORSO", "5.00"), ("12345678901", "-1.00"))
+    groups = merchant_breakdown(rows, ["Other"] * 3, "Other")
+    assert sum((g["total"] for g in groups), D("0")) == D("26.00")
+    assert {g["merchant"]: g["unit"] for g in groups}["SHOP RIMBORSO"] == "transaction"
+    assert all(g["merchant"] for g in groups)
+
+
+# --- challenge_saving: one fewer purchase at a repeat merchant ---
+
+def option(category, merchant, count, saving, per_year):
+    return {"category": category, "merchant": merchant, "count": count,
+            "saving": D(saving), "per_year": D(per_year)}
+
+
+def test_challenge_saving_sept_by_hand(sept):
+    assert challenge_saving(*sept) == [
+        option("Groceries", "ESSELUNGA MILANO LORENTEGGIO", 3, "42.23", "506.76"),
+        option("Groceries", "CARREFOUR EXPRESS MILANO", 3, "27.13", "325.56"),
+        option("Eating out", "GLOVO", 3, "18.93", "227.16"),
+        option("Eating out", "BAR BASSO MILANO", 2, "11.75", "141.00"),
+        option("Transport", "ATM MILANO TICKET", 2, "2.20", "26.40"),
+        option("Shopping", "AMAZON EU SARL", 2, "34.50", "414.00"),   # 68.99 / 2 = 34.495
+    ]
+
+
+def test_challenge_saving_needs_two_purchases():
+    assert challenge_saving(made(("BAR", "-5.00")), ["Eating out"]) == []
+
+
+def test_challenge_saving_excludes_rent_non_spending_and_money_in():
+    rows = made(*[("AFFITTO", "-250.00")] * 2, *[("SALARY", "10.00")] * 2,
+                *[("SAVINGS", "-10.00")] * 2, *[("POS", "-10.00")] * 2,
+                ("SHOP", "-1.00"), ("SHOP", "1.00"))
+    labels = (["Rent"] * 2 + ["Income"] * 2 + ["Transfer to own account"] * 2
+              + ["Needs review"] * 2 + ["Shopping", "Other"])
+    assert challenge_saving(rows, labels) == []
+
+
+def test_challenge_saving_is_decimal_and_per_year_uses_the_rounded_saving():
+    (o,) = challenge_saving(made(("BAR", "-0.03"), ("BAR", "-0.02")), ["Eating out"] * 2)
+    assert (o["saving"], o["per_year"]) == (D("0.03"), D("0.36"))
+    assert isinstance(o["saving"], D) and isinstance(o["per_year"], D)
+
+
+# --- category_verdict ---
+
+@pytest.mark.parametrize("actual,budget,expected", [
+    ("100.01", "100", "over"), ("100.00", "100", "watch"), ("90.00", "100", "watch"),
+    ("89.99", "100", "doing well"), ("0", "100", "doing well"), ("0", "0", "doing well"),
+    ("0.01", "0", "over"), ("-5.00", "0", "doing well"),
+])
+def test_category_verdict(actual, budget, expected):
+    assert category_verdict(D(actual), D(budget), "Groceries") == expected
+
+
+def test_rent_within_budget_is_always_doing_well():
+    assert category_verdict(D("520"), D("520"), "Rent") == "doing well"
+    assert category_verdict(D("500"), D("520"), "Rent") == "doing well"
+    assert category_verdict(D("520.01"), D("520"), "Rent") == "over"
+
+
+# --- idea_options: the savings worth suggesting ---
+
+def test_idea_options_sept_by_hand(sept):
+    # ATM ticket saves 2.20: under 5 EUR a month, so it is not suggested
+    assert [(o["category"], o["merchant"], o["saving"]) for o in idea_options(*sept)] == [
+        ("Groceries", "ESSELUNGA MILANO LORENTEGGIO", D("42.23")),
+        ("Groceries", "CARREFOUR EXPRESS MILANO", D("27.13")),
+        ("Eating out", "GLOVO", D("18.93")),
+        ("Eating out", "BAR BASSO MILANO", D("11.75")),
+        ("Shopping", "AMAZON EU SARL", D("34.50")),
+    ]
+
+
+def test_idea_options_threshold_is_five_a_month():
+    rows = made(*[("A", "-5.00")] * 2, *[("B", "-4.99")] * 2)
+    assert [o["merchant"] for o in idea_options(rows, ["Shopping"] * 4)] == ["A"]
+
+
+def test_idea_options_are_the_three_biggest_merchants_not_the_biggest_savings():
+    # totals: SMALL BUT OFTEN 60, B 40, C 30, DEAR 24 (its saving, 12, is high); TINY 40 saves 2
+    rows = made(*[("SMALL BUT OFTEN", "-6.00")] * 10, *[("B", "-8.00")] * 5, *[("C", "-10.00")] * 3,
+                *[("DEAR", "-12.00")] * 2, *[("TINY", "-2.00")] * 20)
+    assert [o["merchant"] for o in idea_options(rows, ["Eating out"] * len(rows))] == [
+        "SMALL BUT OFTEN", "B", "C"]
+
+
+# --- one merchant, however its order lines are worded ---
+
+def test_the_two_amazon_lines_are_one_merchant():
+    rows = made(("AMAZON EU SARL", "-17.49"),
+                ("AMAZON EU SARL ORDINE INVIATO A MARIA.VERDI@EXAMPLE.COM", "-29.99"))
+    assert merchant_breakdown(rows, ["Shopping"] * 2, "Shopping") == [
+        {"merchant": "AMAZON EU SARL", "count": 2, "unit": "order", "total": D("47.48")}]
+    (o,) = challenge_saving(rows, ["Shopping"] * 2)
+    assert (o["merchant"], o["count"], o["saving"]) == ("AMAZON EU SARL", 2, D("23.74"))

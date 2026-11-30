@@ -143,3 +143,52 @@
 - Each question is still answered on its own: earlier messages are not sent to the model, and the panel says so. Follow-ups such as "and groceries?" will not be understood.
 - After a new analysis or a review, old answers stay with a note that they used earlier figures. "Reset my data" clears the conversation and drops any answer still on its way. The conversation lives only in the page: a reload clears it, nothing is saved.
 - Checked in headless Chrome at 1000px and 375px with a faked server (open/close, no send before analysis, history, warning, error, reset); not tried by hand, on a real phone or against the real model.
+
+## UI cleanup (frontend only)
+- Replaces the earlier notes about on-page explanations and the agent trace: explanatory sentences and both "How the ... got this" sections are gone. `/api/ask` and `/api/analyse` are unchanged and still return `steps` and `numbers_checked` (API tests still cover them).
+- One badge per tip and per chat answer: "✓ verified" or "⚠ unverified numbers" (the tooltip lists them; tooltips do not show on touch screens). The server's warning paragraph is hidden in the chat because the badge replaces it. A tip with no saving amount gets the warning badge. An answer with no numbers, or an unfinished one, gets no badge, so nothing unchecked is called verified.
+- "✓ verified" only means each number appears in the agent's tool results, not that it supports the claim (see Your Coach limits). The page no longer explains this.
+- Privacy: the two paragraphs became one line that keeps both facts: categorising sends anonymised descriptions only (to OpenAI); the Coach and chat also see totals, budget and amounts, never transaction dates.
+- Also removed: the CSV column format (a wrong file still gets an error naming the missing columns) and the hint that the chat does not remember earlier questions (still true).
+- Currency stays visible in "Your monthly budget (EUR)" and the chart title.
+- Layout: full width; table and chart side by side from 960px; Coach cards 1 / 2 / 3 columns (from 640px and 1024px); review items in columns when there is room; smaller table text under 480px.
+- Frontend tests: removed the two assertions for "How the Coach got these" and "How the agent got this answer"; added `test_page_has_no_explanations_or_agent_steps_only_badges`.
+- Checked in headless Chrome at 1440, 900 and 375px with a faked server. The chart's text is still very small on a phone (it scales with the width).
+
+## Layout tweak (frontend only)
+- Page is centred, at most 1400px wide, with 24px side padding (12px on phones). This replaces the edge-to-edge layout above.
+- First row from 896px: statement (narrow) beside budget (wide); budget inputs are a fixed-width grid. The preview moved below this row, so it now comes after the Analyse button in the page.
+- The preview shows only masked rows; "Show all N" / "Show masked only" toggles the full table and resets for each new file. With nothing masked the table is hidden until toggled; with everything masked there is no toggle.
+- Trade-off: unmasked rows are hidden by default, but those are where a missed name would be ("PAGAMENTO POS MARIO ROSSI", see Privacy limits). To check for one, the user has to open the full table.
+- On a 375x667 phone the cards stack and Analyse starts just below the first screen.
+- Frontend tests: no existing test changed; added `test_page_layout_top_row_and_masked_only_preview`.
+
+## Structured Coach (replaces the tips described under "Your Coach")
+- The flat 4-5 tips are gone. `coach` in `/api/analyse` is now `{summary, cards, steps, finished, numbers_checked, unverified_numbers, error}`; there is one card per budget category with `{category, verdict, actual, budget, variance, merchants, analysis, ideas, unverified_numbers, numbers_checked}`. No challenges section exists or was built.
+- Decisions (group): verdict is Python's (over = above budget; watch = 90% to 100% used; Rent within budget is always doing well). `challenge_saving`: one fewer purchase saves the merchant's average this month (half up to the cent), per year = that x 12; merchants bought from 2+ times. I also left Rent out of saving options (fixed cost).
+- The model sends only `{good, fix, categories: [{category, analysis, ideas: [{merchant, action}]}]}`. Python looks up (category, merchant) and attaches the saving; any figure the model puts in those fields is ignored. Unknown, wrong-category and repeated merchants are dropped; max 3 ideas. One idea per merchant, so a category with one eligible merchant shows one idea, and one with none shows none.
+- Cards, verdicts and merchant groups are pure Python, so they still show when the model fails or replies badly.
+- Merchant groups use the habit_cost grouping; their totals are net and add up to the category's actual. The unit is "order" (ORDER/ORDINE in the name), "transaction" (group includes money back), else "purchase": a statement cannot tell a "visit".
+- The verdict is sent to the model as `status`: the key "verdict" contains "VERDI", a fake surname the privacy test scans for. The test was left strict.
+- Card badge covers the sentence and the improvement shown; each idea in the panel has its own. After a review the whole Coach snapshot stays, marked as out of date.
+- Tests changed with the group's permission: `habit_cost, challenge_saving` end the expected tool list; the tip-format tests were replaced by structured-analysis tests.
+- One real run (gpt-6.1-terra, demo_nov): 2 model calls (variance, habit_cost, challenge_saving), no error, 9 of 9 ideas matched, 15 numbers verified. Weakness: every card sentence only restated verdict, spend and budget; none said what drives the figure. The three Eating out ideas together are far smaller than its 134.00 overrun. Categories differed slightly from the earlier run (Shopping 161.28 vs 166.88), as expected without temperature=0.
+- Limits: a verified number may still not support its sentence; an action's wording could disagree with "one fewer"; "one sentence" and advice quality rely on the prompt; an average may match no real purchase; repeated cash withdrawals in Other could appear as ideas.
+
+## Compact Coach cards (replaces the card and badge notes under "Structured Coach")
+- A card shows category, status, "X € of Y €", a progress bar (capped at full) and one short sentence on what is going well or not, and why. No saving ideas on cards; they are in the detail panel with the merchant groups.
+- The `variance` tool result now has `top_merchants` (top 3 per category) so the Coach can say why. No new tool.
+- Python hides a card sentence that quotes both the spent amount and the budget. Quoting one of them is allowed; "short" and "gives a reason" rely on the prompt.
+- Decisions (group): ideas come from up to 3 repeat merchants per category with the biggest monthly total, one fewer purchase each, valued at that merchant's own average; savings under 5 € a month are skipped (exactly 5 € is kept). `idea_options` does this; `challenge_saving` is still the unfiltered calculation. Ideas are ordered by merchant total.
+- One badge for the whole Coach section ("✓ verified", or "⚠ unverified numbers" if anything fails). A failing summary, card sentence or idea also carries its own warning. Chat answers keep their own badge.
+- "€" everywhere: page text and prompts changed; AI-written text is also converted on display (`euros()` in app.js), so the API strings themselves are unchanged. Bank descriptions are shown as written. The example chip still says "50 euros".
+- Tests changed: `test_challenge_saving_tool_result` (5 options instead of 6) and `test_at_most_three_ideas_per_card` (test purchases raised from 2 € to 6 €; same expected result).
+- One real run (gpt-6.1-terra, demo_nov): no error, 7 of 7 ideas matched, nothing unverified, sentences gave reasons without repeating the card figures. One reason was misleading: Shopping "led by Zalando and university bookstore", but Amazon is split into two merchant groups ("... ORDINE INVIATO A [EMAIL]") that together (47.48 €) exceed Zalando (39.90 €). Grouping was not changed. The number check cannot catch a wrong "why".
+- Not checked in a browser after this change (visual check left to the group).
+
+## Merchant names (analysis._merchant)
+- A merchant name is the anonymised description, upper case, without order/ticket numbers, without masked placeholders ([IBAN], [EMAIL], [CF], [PHONE], [CARD], [NAME]) and without trailing ORDINE, ORDER, INVIATO A, or a leftover label (CARTA, IBAN, CF, TEL). Used by habit_cost, merchant groups and saving ideas. What is sent to the model for categorising is unchanged.
+- So "AMAZON EU SARL ORDINE INVIATO A [EMAIL]" and "AMAZON EU SARL" are one merchant, and "GLOVO ORDER 10231" is "GLOVO". "order" vs "purchase" is now read from the full descriptions: a group counts as orders if any of its lines says ORDER/ORDINE (so both Amazon lines are "orders").
+- demo_nov: no other merchant is split by this kind of wording. Kept apart on purpose: ATM ticket / ATM monthly pass; the two Trenitalia lines (different routes and wording); Zalando / its refund.
+- Limits: dropping [NAME] means transfers to different people with the same wording share a group; the same shop written in other ways (branch, city) stays separate; removed words in the middle of a description stay.
+- Tests: with the group's permission, 16 expected-name strings changed ("GLOVO ORDER" to "GLOVO"; the anonymised-name test now expects "AMAZON"). No amounts or counts changed. Added `test_the_two_amazon_lines_are_one_merchant`.
