@@ -192,3 +192,14 @@
 - demo_nov: no other merchant is split by this kind of wording. Kept apart on purpose: ATM ticket / ATM monthly pass; the two Trenitalia lines (different routes and wording); Zalando / its refund.
 - Limits: dropping [NAME] means transfers to different people with the same wording share a group; the same shop written in other ways (branch, city) stays separate; removed words in the middle of a description stay.
 - Tests: with the group's permission, 16 expected-name strings changed ("GLOVO ORDER" to "GLOVO"; the anonymised-name test now expects "AMAZON"). No amounts or counts changed. Added `test_the_two_amazon_lines_are_one_merchant`.
+
+## Chat memory
+- Replaces the earlier note that each question is answered on its own. `/api/ask` accepts an optional `history` of `{question, answer}`; the response is unchanged. Badly formed history is a 400 with no model call.
+- A turn is a question and its answer; the last 6 are sent, as plain messages (no old tool calls or results). Cap: question 1000, answer 1500 characters, about 15,000 characters of history at most.
+- The page keeps only finished answers (flagged ones included; not errors, step-limit or empty answers), as the model wrote them (no server warning, no € conversion). It is a JavaScript variable: a reload clears it; nothing is written to disk and the server stores nothing.
+- Decisions (group): numbers typed in the current or a re-sent question count as verified, numbers from earlier answers never do; a new analysis restarts the memory (a review keeps it); `privacy.anonymise` now masks the current question too, not only the history. Masking happens before cutting.
+- Only what the model saw before is sent again: questions, its own answers, anonymised descriptions and amounts inside them. Transaction dates are still never sent; a date the user types is not removed.
+- The system prompt says earlier messages only explain follow-ups and that figures must be fetched again.
+- `tests/test_chat_memory.py` runs the real memory and clear functions from app.js with Node or macOS jsc, and is skipped where neither exists (for example Windows without Node). No existing test changed.
+- One real exchange (gpt-6.1-terra, demo_nov): "Am I over budget on eating out?" then "and groceries?" was understood, called the tools again, and all numbers verified. A single exchange, not an evaluation.
+- Limits: masking is pattern-based, so some typed names get through (see Privacy). History comes from the browser and the server cannot prove it is what was really said: it is masked and capped, and its answers never verify numbers, but its questions can. The restart after a new analysis is enforced by this page only, so a second open tab could still send older turns. Not checked in a real browser.

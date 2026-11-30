@@ -393,7 +393,8 @@ async function analyse(event) {
     const csv = await file.text();
     const data = await post("/api/analyse", { csv, budget });
     render(data);
-    noteDataChange("New analysis. Answers above used the earlier figures.");
+    chatMemory.clear(); // another statement: its predecessor's turns are no longer sent
+    noteDataChange("New analysis. The AI no longer sees the messages above.");
     renderCoach(data.coach); // only a new analysis brings new tips
     setStatus(`Done: ${data.transaction_count} transactions analysed.`);
   } catch (e) {
@@ -553,6 +554,24 @@ let hasAnalysis = false;   // true once this page shows an analysis
 let asking = false;        // one question at a time
 let chatGeneration = 0;    // bumped by a reset, so a late answer is dropped
 
+// ---- chat memory (no page code: the tests run this block on its own) ----
+// This page's finished turns, sent with each question. Never stored; a reload forgets them.
+const MAX_HISTORY_TURNS = 6;
+const chatMemory = {
+  turns: [],
+  version: 0, // bumped by clear(), so an answer asked before it is not remembered
+  history() { return this.turns.slice(); },
+  add(question, answer, version) {
+    if (version !== this.version) return;
+    this.turns = this.turns.concat([{ question, answer }]).slice(-MAX_HISTORY_TURNS);
+  },
+  clear() {
+    this.turns = [];
+    this.version += 1;
+  },
+};
+// ---- end chat memory ----
+
 function setChatOpen(open) {
   $("chat-panel").hidden = !open;
   $("chat-toggle").setAttribute("aria-expanded", String(open));
@@ -580,20 +599,30 @@ function noteDataChange(message) {
   log.append(el("p", { className: "chat-note" }, message));
 }
 
-function resetChat() {
-  // The saved data was deleted: the conversation quotes it, so it goes too.
+function clearChat() {
+  // "New chat": forget the conversation, keep the analysis.
+  chatMemory.clear();
   chatGeneration += 1;
-  hasAnalysis = false;
   asking = false;
   $("ask-btn").disabled = false;
   $("chat-log").replaceChildren();
   $("question").value = "";
 }
 
-function showAnswer(reply, data) {
-  // The server puts its warning in the first paragraph; the badge replaces it.
+function resetChat() {
+  // The saved data was deleted: the conversation quotes it, so it goes too.
+  clearChat();
+  hasAnalysis = false;
+}
+
+function modelText(data) {
+  // What the AI itself wrote: the server puts its own warning in a first paragraph.
   const [, ...rest] = data.answer.split("\n\n");
-  const answer = data.warning && rest.length > 0 ? rest.join("\n\n") : data.answer;
+  return data.warning && rest.length > 0 ? rest.join("\n\n") : data.answer;
+}
+
+function showAnswer(reply, data) {
+  const answer = modelText(data); // the badge replaces the server's warning
   const parts = [el("p", { className: "answer" }, euros(answer))];
   if (data.unverified_numbers.length > 0) {
     parts.push(badge(false, unverifiedDetail(data.unverified_numbers)));
@@ -614,15 +643,17 @@ async function ask(event) {
     return;
   }
   const generation = chatGeneration;
+  const memoryVersion = chatMemory.version;
   asking = true;
   $("ask-btn").disabled = true;
   $("question").value = "";
   reply.textContent = "Thinking\u2026";
   scrollChatTo(exchange);
   try {
-    const data = await post("/api/ask", { question });
+    const data = await post("/api/ask", { question, history: chatMemory.history() });
     if (generation !== chatGeneration) return;
     showAnswer(reply, data);
+    if (data.finished) chatMemory.add(question, modelText(data), memoryVersion);
   } catch (e) {
     if (generation !== chatGeneration) return;
     reply.classList.add("failed");
@@ -643,6 +674,10 @@ for (const button of document.querySelectorAll(".example")) {
 $("detail-close").addEventListener("click", () => $("coach-detail").close());
 $("chat-toggle").addEventListener("click", () => setChatOpen($("chat-panel").hidden));
 $("chat-close").addEventListener("click", () => setChatOpen(false));
+$("new-chat").addEventListener("click", () => {
+  clearChat();
+  $("question").focus();
+});
 $("chat-panel").addEventListener("keydown", (event) => {
   if (event.key === "Escape") setChatOpen(false);
 });

@@ -677,3 +677,101 @@ def test_ideas_are_ordered_by_the_merchants_impact(monkeypatch, sept):
 def test_an_idea_under_five_a_month_is_dropped(monkeypatch, sept):
     result, _ = coach(monkeypatch, sept, reply(entry("Transport", ideas=[idea("ATM MILANO TICKET")])))
     assert card(result, "Transport")["ideas"] == []
+
+
+# --- conversation memory: earlier turns are context, nothing more ---
+
+def turn(question, answer="OK."):
+    return {"question": question, "answer": answer}
+
+
+def follow_up(monkeypatch, sept, question, history, script=None):
+    fake = FakeModel(monkeypatch, script or [say("ok")])
+    result = agent.answer_question(question, *sept, BUDGET, history=history)
+    return result, fake
+
+
+def conversation(messages):
+    return [(m["role"], m["content"]) for m in messages[1:]]
+
+
+def test_a_follow_up_receives_the_previous_turns_in_order(monkeypatch, sept):
+    history = [turn("Am I over budget on eating out?", "No, you are under."),
+               turn("What about rent?", "Rent is on budget.")]
+    _, fake = follow_up(monkeypatch, sept, "and groceries?", history)
+    messages = fake.calls[0][0]
+    assert messages[0] == {"role": "system", "content": agent.SYSTEM_PROMPT}
+    assert conversation(messages) == [
+        ("user", "Am I over budget on eating out?"), ("assistant", "No, you are under."),
+        ("user", "What about rent?"), ("assistant", "Rent is on budget."),
+        ("user", "and groceries?")]
+
+
+def test_history_is_capped_at_the_last_six_turns(monkeypatch, sept):
+    history = [turn(f"question {c}", f"answer {c}") for c in "abcdefghi"]
+    _, fake = follow_up(monkeypatch, sept, "next?", history)
+    sent = conversation(fake.calls[0][0])
+    assert agent.MAX_HISTORY_TURNS == 6
+    assert len(sent) == 13
+    assert sent[0] == ("user", "question d") and sent[-2] == ("assistant", "answer i")
+
+
+def test_long_history_texts_are_cut(monkeypatch, sept):
+    _, fake = follow_up(monkeypatch, sept, "next?", [turn("q " * 5000, "a " * 5000)])
+    (_, question), (_, answer), _ = conversation(fake.calls[0][0])
+    assert len(question) == agent.MAX_HISTORY_QUESTION_CHARS == 1000
+    assert len(answer) == agent.MAX_HISTORY_ANSWER_CHARS == 1500
+
+
+def test_questions_and_history_are_masked_before_sending(monkeypatch, sept):
+    history = [turn("Did BONIFICO DA ROSSI MARIO arrive?", "It came from mario.rossi@example.com.")]
+    _, fake = follow_up(monkeypatch, sept,
+                        "What about IT60X0542811101000000123456 and card 5555555555554444?", history)
+    sent = json.dumps(fake.calls[0][0])
+    for secret in ["ROSSI", "example.com", "IT60X0542811101000000123456", "5555555555554444"]:
+        assert secret not in sent, secret
+    assert all(p in sent for p in ["[NAME]", "[EMAIL]", "[IBAN]", "[CARD]"])
+
+
+def test_masking_happens_before_cutting(monkeypatch, sept):
+    # cut first and half an IBAN would be left, which no longer looks like one
+    padding = "x" * (agent.MAX_HISTORY_ANSWER_CHARS - 14) + " "
+    _, fake = follow_up(monkeypatch, sept, "next?", [turn("q", padding + "IT60X0542811101000000123456")])
+    assert "IT60X" not in json.dumps(fake.calls[0][0])
+
+
+def test_numbers_from_earlier_questions_count(monkeypatch, sept):
+    result, _ = follow_up(monkeypatch, sept, "and groceries?", [turn("Can I save 55 this month?")],
+                          [say("You asked about 55.")])
+    assert result.unverified_numbers == []
+
+
+def test_numbers_from_earlier_answers_never_count(monkeypatch, sept):
+    result, _ = follow_up(monkeypatch, sept, "and again?", [turn("Savings?", "They are -27.18.")],
+                          [say("Still -27.18.")])
+    assert result.unverified_numbers == ["27.18"]
+
+
+def test_an_earlier_figure_fetched_again_from_the_tools_counts(monkeypatch, sept):
+    result, _ = follow_up(monkeypatch, sept, "and again?", [turn("Savings?", "They are -27.18.")],
+                          [ask([call("savings")]), say("Still -27.18.")])
+    assert result.unverified_numbers == []
+
+
+def test_a_number_from_a_question_beyond_the_cap_no_longer_counts(monkeypatch, sept):
+    history = [turn("Can I save 55?")] + [turn(f"question {c}") for c in "abcdef"]
+    result, _ = follow_up(monkeypatch, sept, "next?", history, [say("You asked about 55.")])
+    assert result.unverified_numbers == ["55"]
+
+
+def test_without_history_nothing_changes_and_the_coach_gets_none(monkeypatch, sept):
+    _, fake = follow_up(monkeypatch, sept, "How am I doing?", [])
+    assert conversation(fake.calls[0][0]) == [("user", "How am I doing?")]
+    fake = FakeModel(monkeypatch, [say("{}")])
+    agent.coach(*sept, BUDGET)
+    assert conversation(fake.calls[0][0]) == [("user", agent.COACH_REQUEST)]
+
+
+def test_system_prompt_says_to_fetch_figures_again(monkeypatch, sept):
+    p = agent.SYSTEM_PROMPT
+    assert "follow-up" in p and "call the tools again" in p and "outdated" in p

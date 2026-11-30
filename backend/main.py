@@ -4,6 +4,7 @@ import logging
 import os
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -12,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend import analysis, categorise, privacy, user_state
-from backend.agent import answer_question, coach, coach_cards, describe_steps, money
+from backend.agent import MAX_HISTORY_TURNS, answer_question, coach, coach_cards, describe_steps, money
 from backend.categorise import BUDGET_CATEGORIES, CATEGORIES, INCOME, NEEDS_REVIEW
 from backend.parser import parse_csv_text
 
@@ -43,6 +44,7 @@ class ReviewRequest(BaseModel):
 
 class AskRequest(BaseModel):
     question: str
+    history: Any = []  # the browser's earlier turns; checked by _parse_history
 
 
 class ApiError(Exception):
@@ -81,6 +83,19 @@ def _parse_budget(raw: dict) -> dict:
             raise ApiError(400, f"budget for {category}: must be a number of 0 or more")
         budget[category] = amount
     return {c: budget.get(c, Decimal("0.00")) for c in BUDGET_CATEGORIES}
+
+
+def _parse_history(raw) -> list[dict]:
+    """The turns that will be used, each with a non-empty question and answer."""
+    wrong = ApiError(400, "Chat history must be a list of {question, answer} texts.")
+    if not isinstance(raw, list):
+        raise wrong
+    recent = raw[-MAX_HISTORY_TURNS:]
+    for turn in recent:
+        if not (isinstance(turn, dict) and all(
+                isinstance(turn.get(k), str) and turn[k].strip() for k in ("question", "answer"))):
+            raise wrong
+    return recent
 
 
 def _require_state():
@@ -215,7 +230,9 @@ def api_ask(req: AskRequest):
     question = req.question.strip()
     if not question or len(question) > MAX_QUESTION_CHARS:
         raise ApiError(400, f"Write a question of 1 to {MAX_QUESTION_CHARS} characters.")
-    result = _model_call(answer_question, question, s["transactions"], s["labels"], s["budget"])
+    history = _parse_history(req.history)  # used for this call only, never stored
+    result = _model_call(answer_question, question, s["transactions"], s["labels"], s["budget"],
+                         history)
     return {
         "answer": result.answer,
         "warning": bool(result.unverified_numbers),

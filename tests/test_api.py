@@ -784,3 +784,65 @@ def test_page_coach_has_one_badge_progress_bars_and_the_euro_sign():
     assert "card-bar" in script and ".card-bar" in style
     card_code = script[script.index("function coachCard("):script.index("function openDetail(")]
     assert "saving" not in card_code.lower() and "idea" not in card_code.lower()
+
+
+# ---------------------------------------------------------------- chat memory
+
+def ask_with(history, question="and groceries?"):
+    return client.post("/api/ask", json={"question": question, "history": history})
+
+
+def sent_turns(messages):
+    return [(m["role"], m["content"]) for m in messages if m["role"] != "system"]
+
+
+def test_ask_passes_the_history_to_the_model(monkeypatch, analysed):
+    calls = fake_agent(monkeypatch, [text("ok")])
+    history = [{"question": "Am I over on eating out?", "answer": "No."}]
+    assert ask_with(history).status_code == 200
+    assert sent_turns(calls[0]) == [("user", "Am I over on eating out?"), ("assistant", "No."),
+                                    ("user", "and groceries?")]
+
+
+def test_only_the_latest_turns_are_read_and_sent(monkeypatch, analysed):
+    calls = fake_agent(monkeypatch, [text("ok")])
+    history = ["junk older than the cap"] + [{"question": f"q{c}", "answer": "a"} for c in "abcdef"]
+    assert ask_with(history).status_code == 200
+    assert len(sent_turns(calls[0])) == 13
+
+
+@pytest.mark.parametrize("history", [
+    "text", {"question": "q", "answer": "a"}, None, ["text"], [{"question": "q"}],
+    [{"question": "q", "answer": ""}], [{"question": 5, "answer": "a"}],
+    [{"question": "  ", "answer": "a"}],
+])
+def test_badly_formed_history_is_refused_without_a_model_call(monkeypatch, analysed, history):
+    forbid_model(monkeypatch)
+    r = ask_with(history)
+    assert r.status_code == 400 and "history" in r.json()["error"].lower()
+
+
+def test_the_server_remembers_no_conversation_even_after_reset(monkeypatch, labels):
+    fake_categoriser(monkeypatch, model_answer(labels))
+    analyse()
+    calls = fake_agent(monkeypatch, [text("first")])
+    ask_with([], "remember the word pineapple")
+    calls = fake_agent(monkeypatch, [text("ok")])
+    ask_with([], "second")
+    assert sent_turns(calls[0]) == [("user", "second")]
+    client.post("/api/reset")
+    assert ask_with([]).status_code == 409                   # nothing left to ask about
+    fake_agent(monkeypatch, [text("{}")])
+    analyse()
+    calls = fake_agent(monkeypatch, [text("ok")])
+    assert ask("third").status_code == 200                   # no history key at all
+    assert sent_turns(calls[0]) == [("user", "third")]
+    assert "pineapple" not in json.dumps(calls)
+
+
+def test_page_has_a_new_chat_button():
+    page, script = client.get("/").text, client.get("/app.js").text
+    panel = page[page.index('id="chat-panel"'):page.index("<script")]
+    assert 'id="new-chat"' in panel and "New chat" in panel
+    assert "history: chatMemory.history()" in script
+    assert "The AI no longer sees the messages above." in script

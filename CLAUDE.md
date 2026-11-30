@@ -18,6 +18,7 @@
 - `backend/main.py`: entry point; serves the page and the API on one port.
 - `backend/llm.py`: the only file that calls the model (categorising and tool calling).
 - `backend/parser.py`: reads statements into transactions.
+- Chat memory: the browser keeps this page's finished turns and sends them with `/api/ask`; the server stores none. `agent.py` sends at most the last 6 (question 1000, answer 1500 characters), masked before cutting. "New chat" and "Reset my data" clear them; a new analysis restarts them; a review does not. Numbers typed in re-sent questions count as verified; numbers from earlier answers never do.
 - `backend/privacy.py`: masks personal data (IBAN, card, codice fiscale, email, phone, names after transfer words) in descriptions before anything goes to the model.
 - `backend/user_state.py`: local single-user memory in `data/user_state.json` (gitignored): the last budget and the savings of each analysed month. Only main.py uses it.
 - `backend/categorise.py`: gets categories from llm.py and validates the structured output.
@@ -43,7 +44,7 @@
 - No new frameworks, no database, no features nobody asked for.
 - Never edit a test or an expected result to make it pass. If a test seems wrong, say so and ask.
 - Never call the model outside `backend/llm.py`.
-- Never send raw descriptions to the model; always go through privacy.py.
+- Never send raw descriptions to the model; always go through privacy.py. The same applies to typed chat questions and to re-sent chat history.
 - Never commit `data/user_state.json` or send it to the model (no budget history, no savings totals).
 - Never read, print or commit `.env`. Never commit real bank statements.
 - Never invent transactions, amounts, dates or balances.
